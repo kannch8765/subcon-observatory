@@ -192,3 +192,19 @@ def test_mode_publish_error_is_not_an_exporter_failure(deployment, tmp_path, mon
     health_report = json.loads((tmp_path / "telemetry/health.json").read_text())
     assert health_report["collector"]["errors"] == []
     assert health_report["last_success_at"] == NOW.isoformat()
+
+
+def test_missing_metrics_never_preserve_a_prior_mode_banner(tmp_path):
+    root = tmp_path / "charts"
+    day = root / "2026-10-18"
+    day.mkdir(parents=True)
+    (root / "latest").symlink_to(day.name)
+    page = day / "report.html"
+    page.write_text("<h1>report</h1>")
+    import pytest
+    for mode in ("detached", "enabled", "detached"):
+        with pytest.raises(FileNotFoundError):
+            charts.reconcile_mode(root, mode == "detached")
+        assert page.read_text().count("data-collection-mode=") == 1
+        assert f'data-collection-mode="{mode}"' in page.read_text()
+        assert "generation mode unknown" in page.read_text()

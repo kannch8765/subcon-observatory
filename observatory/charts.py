@@ -398,12 +398,27 @@ def build(db, tz, day, thresholds, generated_at=None, detached=False):
             "thresholds": {name: {"warn": w, "alert": a} for name, (w, a) in thresholds.items()}}
     if detached:
         data["letta"] = "unavailable"
-        page = page.replace("<h1>", "<p>Letta unavailable. Step, token, cache and database figures are historical only.</p><h1>", 1)
+        page = page.replace("<h1>", "<p>Letta unavailable at report generation. Step, token, cache and database figures are historical only.</p><h1>", 1)
     return page, data
 
 
-MODE_NOTE = '<p data-collection-mode="detached">Letta unavailable. This report predates the switch. Letta figures are historical only.</p>'
-ATTACHED_NOTE = '<p data-collection-mode="enabled">Letta collection enabled. This report was generated while Letta collection was disabled.</p>'
+MODE_NOTE = re.compile(r'<p data-collection-mode="(?:enabled|detached)">[^<]*</p>')
+
+
+def annotate_mode(page, html, detached, built_detached):
+    updated = MODE_NOTE.sub("", html)
+    if detached != built_detached:
+        mode = "detached" if detached else "enabled"
+        status = "Letta unavailable" if detached else "Letta collection enabled"
+        context = ("Report generation mode unknown." if built_detached is None else
+                   "This report was generated while Letta collection was disabled." if built_detached else
+                   "This report predates the switch. Letta figures are historical only.")
+        note = f'<p data-collection-mode="{mode}">{status}. {context}</p>'
+        if "<h1>" not in updated:
+            raise ValueError("unknown chart layout")
+        updated = updated.replace("<h1>", note + "<h1>", 1)
+    if updated != html:
+        replace_text(page, updated)
 
 
 def reconcile_mode(root, detached):
@@ -420,24 +435,19 @@ def reconcile_mode(root, detached):
     html = page.read_text()
     try:
         data = json.loads(metrics.read_text())
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or data.get("day") != day or data.get("schema") != "subcon_charts_v1":
             raise ValueError("invalid chart metrics")
+        built_detached = data.get("built_detached", data.get("letta") == "unavailable")
+        if type(built_detached) is not bool:
+            raise ValueError("invalid chart mode")
     except (OSError, ValueError):
-        if detached and MODE_NOTE not in html:
-            replace_text(page, MODE_NOTE + html)
+        annotate_mode(page, html, detached, None)
         raise
-    built_detached = data.get("built_detached", data.get("letta") == "unavailable")
-    note = "" if detached == built_detached else (MODE_NOTE if detached else ATTACHED_NOTE)
-    updated = html.replace(MODE_NOTE, "").replace(ATTACHED_NOTE, "")
-    if note:
-        updated = updated.replace("<h1>", note + "<h1>", 1)
-        if note not in updated:
-            raise ValueError("unknown chart layout")
-    if updated != html:
-        replace_text(page, updated)
-    if data.get("collection_mode", "detached" if built_detached else "enabled") != ("detached" if detached else "enabled"):
+    annotate_mode(page, html, detached, built_detached)
+    mode = "detached" if detached else "enabled"
+    if data.get("collection_mode", "detached" if built_detached else "enabled") != mode:
         data["built_detached"] = built_detached
-        data["collection_mode"] = "detached" if detached else "enabled"
+        data["collection_mode"] = mode
         if detached or built_detached:
             data["letta"] = "unavailable"
         else:
