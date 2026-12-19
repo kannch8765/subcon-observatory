@@ -197,3 +197,16 @@ def test_detached_collection_without_postgres(deployment, tmp_path):
     assert collect.run(dict(cfg, TRACE_RETENTION_SUSPENDED="1"), now=NOW)[0]
     assert not {"blocks_over_limit", "letta_failed_step_share_24h", "trace_retention_last_ok_age_h"} & checks()
     assert "letta" in export.default_exporters(deployment)
+
+
+def test_detached_empty_mount_is_not_a_healthy_store(deployment, tmp_path):
+    root = tmp_path / "mount"
+    root.mkdir()
+    cfg = dict(config_for(deployment, tmp_path), STORE_DIR=str(root), COLLECT_LETTA="0")
+    ok, counts, errors = collect.run(cfg, now=NOW)
+    assert not ok and "store" in errors
+    report = json.loads((tmp_path / "telemetry/health.json").read_text())
+    assert "store" in report["collector"]["errors"] and report["overall"] != "ok"
+    assert any(k.startswith("backlog/") for k in counts)
+    (root / "memories.jsonl").touch()
+    assert collect.run(cfg, now=NOW)[0]

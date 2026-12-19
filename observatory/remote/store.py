@@ -4,6 +4,9 @@ import os
 
 D = CONFIG["STORE_DIR"]
 P = lambda name: os.path.join(D, name)
+# A retained mountpoint is not evidence that the canonical ledger is mounted.
+if not os.path.isfile(P("memories.jsonl")):
+    raise RuntimeError("canonical memory ledger unavailable")
 prefix = lambda b: (b or "").rsplit("_", 1)[0] or None
 
 memories = Table("memories", [("mid", "hash"), ("kind", "enum"), ("status", "enum"), ("observed_at", "ts"), ("created_at", "ts"),

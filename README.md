@@ -91,3 +91,7 @@ Retention is an independent database writer. The switch does not stop it or supp
 age warning. Only after a verified final encrypted archive and an approved timer suspension
 also set `TRACE_RETENTION_SUSPENDED=1`. Remove that flag before resuming retention. Restore
 the previous collector settings only with a readable PG source. No schema migration.
+
+The store exporter requires a regular `memories.jsonl` ledger, including a valid
+zero-byte ledger. A missing ledger fails that exporter and flags collection health.
+Other exporters continue. Never create a ledger to bypass an unmounted store.
