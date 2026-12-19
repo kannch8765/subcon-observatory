@@ -403,11 +403,17 @@ def build(db, tz, day, thresholds, generated_at=None, detached=False):
 
 
 def ensure(db, tz, day, root, thresholds, keep_days=KEEP_DAYS, force=False, detached=False):
-    """Write root/<day>/ once (or again with force), then publish `latest` and prune old days. True if written.
+    """Write root/<day>/ once per mode (or again with force), then publish `latest` and prune old days. True if written.
     Publishing runs on every call, so a crash between the directory rename and the link swap heals on the next run."""
     root = pathlib.Path(root)
     out = root / day
     written = False
+    if not force and (out / "report.html").exists():
+        try:
+            cached = json.loads((out / "metrics.json").read_text())
+            force = not isinstance(cached, dict) or (cached.get("letta") == "unavailable") != detached
+        except (OSError, ValueError):
+            force = True
     if force or not (out / "report.html").exists():
         root.mkdir(parents=True, exist_ok=True)
         page, data = build(db, tz, day, thresholds, detached=detached)

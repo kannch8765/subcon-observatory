@@ -147,3 +147,12 @@ def test_bad_chart_config_stays_inside_the_chart_boundary(deployment, tmp_path):
         ok, _, errors = collect.run(config, since="2026-10-01", now=NOW)
         assert ok, errors
         assert value == "" or errors["charts"].startswith("ValueError")  # empty = default hour
+
+
+def test_same_day_mode_switch_rebuilds_cached_report(tmp_path):
+    db = rollup_db(tmp_path, [("2026-10-18", "all", "attempts", 1)])
+    root = tmp_path / "charts"
+    for detached in (False, True, False):
+        assert charts.ensure(db, TZ, "2026-10-18", root, {}, detached=detached)
+        assert ("Letta unavailable" in (root / "latest/report.html").read_text()) == detached
+        assert not charts.ensure(db, TZ, "2026-10-18", root, {}, detached=detached)
