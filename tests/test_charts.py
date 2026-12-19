@@ -147,3 +147,64 @@ def test_bad_chart_config_stays_inside_the_chart_boundary(deployment, tmp_path):
         ok, _, errors = collect.run(config, since="2026-10-01", now=NOW)
         assert ok, errors
         assert value == "" or errors["charts"].startswith("ValueError")  # empty = default hour
+
+
+def test_same_day_mode_switch_rebuilds_cached_report(tmp_path):
+    db = rollup_db(tmp_path, [("2026-10-18", "all", "attempts", 1)])
+    root = tmp_path / "charts"
+    for detached in (False, True, False):
+        assert charts.ensure(db, TZ, "2026-10-18", root, {}, detached=detached)
+        assert ("Letta unavailable" in (root / "latest/report.html").read_text()) == detached
+        assert not charts.ensure(db, TZ, "2026-10-18", root, {}, detached=detached)
+
+
+def test_visible_mode_before_cutoff_and_on_failure(deployment, tmp_path, monkeypatch):
+    from tests.test_collect import failing_export
+    cfg = config_for(deployment, tmp_path)
+    first = datetime.datetime(2026, 10, 16, 7, tzinfo=TZ)
+    assert collect.run(cfg, now=first)[0]
+    root = tmp_path / "telemetry/charts"
+    page = root / "latest/report.html"
+    metrics = root / "latest/metrics.json"
+    original = json.loads(metrics.read_text())
+    assert "Letta unavailable" not in page.read_text()
+    early = first + datetime.timedelta(hours=22)
+    detached = dict(cfg, COLLECT_LETTA="0")
+    assert collect.run(detached, now=early)[0]
+    assert "Letta unavailable" in page.read_text()
+    assert json.loads(metrics.read_text())["letta"] == "unavailable"
+    assert collect.run(cfg, now=early + datetime.timedelta(minutes=5))[0]
+    assert "Letta unavailable" not in page.read_text()
+    monkeypatch.setattr(collect, "export", failing_export)
+    assert not collect.run(detached, now=early + datetime.timedelta(hours=2))[0]
+    assert "Letta unavailable" in page.read_text()
+    assert json.loads(metrics.read_text())["generated_at"] == original["generated_at"]
+    assert not (root / "2026-10-16").exists()
+
+
+def test_mode_publish_error_is_not_an_exporter_failure(deployment, tmp_path, monkeypatch):
+    cfg = config_for(deployment, tmp_path)
+    def broken(*args):
+        raise OSError("fixture")
+    monkeypatch.setattr(charts, "reconcile_mode", broken)
+    ok, _, errors = collect.run(cfg, now=NOW)
+    assert ok and errors["chart_mode"] == "OSError"
+    health_report = json.loads((tmp_path / "telemetry/health.json").read_text())
+    assert health_report["collector"]["errors"] == []
+    assert health_report["last_success_at"] == NOW.isoformat()
+
+
+def test_missing_metrics_never_preserve_a_prior_mode_banner(tmp_path):
+    root = tmp_path / "charts"
+    day = root / "2026-10-18"
+    day.mkdir(parents=True)
+    (root / "latest").symlink_to(day.name)
+    page = day / "report.html"
+    page.write_text("<h1>report</h1>")
+    import pytest
+    for mode in ("detached", "enabled", "detached"):
+        with pytest.raises(FileNotFoundError):
+            charts.reconcile_mode(root, mode == "detached")
+        assert page.read_text().count("data-collection-mode=") == 1
+        assert f'data-collection-mode="{mode}"' in page.read_text()
+        assert "generation mode unknown" in page.read_text()

@@ -168,3 +168,45 @@ def test_plan_does_not_touch_an_existing_database(deployment, tmp_path, monkeypa
     collect.main()
     after = snapshot()
     assert after == before and steps["letta"].startswith("<newest")
+
+
+def test_detached_collection_without_postgres(deployment, tmp_path):
+    from observatory import export
+    import pytest
+    cfg = dict(config_for(deployment, tmp_path), COLLECT_LETTA="0",
+               LETTA_PSQL="/missing", COLLECT_TRACES="1")
+    assert not any(k.startswith("letta") for k in export.default_exporters(cfg))
+    for name in ("letta", "letta_traces"):
+        with pytest.raises(ValueError, match="disabled"):
+            export.run_exporter(name, cfg, local=True)
+    for since in ("2026-10-01", None):
+        ok, counts, errors = collect.run(cfg, since=since, now=NOW)
+        assert ok and not errors
+        assert counts["store/batches"] and not any(k.startswith("letta") for k in counts)
+    path = tmp_path / "telemetry" / "health.json"
+    def checks():
+        report = json.loads(path.read_text())
+        assert report["info"]["letta"] == "unavailable"
+        return {c["name"] for c in report["checks"]}
+    assert "trace_retention_last_ok_age_h" in checks()
+    assert not {"blocks_over_limit", "letta_failed_step_share_24h"} & checks()
+    charts = path.parent / "charts" / "latest"
+    assert "Letta unavailable" in (charts / "report.html").read_text()
+    assert json.loads((charts / "metrics.json").read_text())["letta"] == "unavailable"
+    assert json.loads((path.parent / "digest.json").read_text())["letta"] == "unavailable"
+    assert collect.run(dict(cfg, TRACE_RETENTION_SUSPENDED="1"), now=NOW)[0]
+    assert not {"blocks_over_limit", "letta_failed_step_share_24h", "trace_retention_last_ok_age_h"} & checks()
+    assert "letta" in export.default_exporters(deployment)
+
+
+def test_detached_empty_mount_is_not_a_healthy_store(deployment, tmp_path):
+    root = tmp_path / "mount"
+    root.mkdir()
+    cfg = dict(config_for(deployment, tmp_path), STORE_DIR=str(root), COLLECT_LETTA="0")
+    ok, counts, errors = collect.run(cfg, now=NOW)
+    assert not ok and "store" in errors
+    report = json.loads((tmp_path / "telemetry/health.json").read_text())
+    assert "store" in report["collector"]["errors"] and report["overall"] != "ok"
+    assert any(k.startswith("backlog/") for k in counts)
+    (root / "memories.jsonl").touch()
+    assert collect.run(cfg, now=NOW)[0]

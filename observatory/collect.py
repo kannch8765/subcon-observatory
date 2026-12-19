@@ -12,7 +12,7 @@ TELEMETRY_DIR/charts/<yesterday>/{report.html,metrics.json}; a chart failure is 
 import argparse, datetime, fcntl, json, os, pathlib, shutil, sys, zoneinfo
 
 from observatory import charts, health, rollup, telemetry
-from observatory.export import EXPORTERS, export, load_config
+from observatory.export import EXPORTERS, enabled, export, load_config
 
 ALWAYS = ["store", "whispers", "backlog", "recall_log", "deploy", "letta"]
 ROLLUP_DAYS = 3
@@ -30,8 +30,8 @@ def plan(config, since, db=None):
             return f"<newest {table}.created_at - 1 day>"
         return telemetry.since_day(telemetry.max_value(db, table, "created_at"))
 
-    steps = [(name, bound("letta_steps") if name == "letta" else None) for name in ALWAYS]
-    if config.get("COLLECT_TRACES", "1") != "0":
+    steps = [(name, bound("letta_steps") if name == "letta" else None) for name in ALWAYS if enabled(name, config)]
+    if enabled("letta_traces", config) and config.get("COLLECT_TRACES", "1") != "0":
         traces_since = bound("letta_traces")
         if traces_since:  # never an unbounded provider_traces read: the first one needs --since
             steps.append(("letta_traces", traces_since))
@@ -54,7 +54,7 @@ def daily_charts(db, now, tz, tdir, config, force=False):
         if now.astimezone(tz).hour < int(config.get("CHARTS_AFTER_HOUR") or 6) and not force:
             return None
         charts.ensure(db, tz, rollup.recent_days(now, tz, 2)[1], tdir / "charts", health.thresholds(config),
-                      keep_days=int(config.get("CHARTS_KEEP_DAYS", charts.KEEP_DAYS)), force=force)
+                      keep_days=int(config.get("CHARTS_KEEP_DAYS", charts.KEEP_DAYS)), force=force, detached=not enabled("letta", config))
     except Exception as error:  # the report is a nice-to-have; telemetry and health must still land
         return f"{type(error).__name__}: {error}"
     return None
@@ -74,6 +74,12 @@ def run(config, since=None, now=None):
         work = tdir / "work"
         shutil.rmtree(work, ignore_errors=True)
         try:
+            mode_error = None
+            # Published availability must converge even before the daily cutoff or on exporter failure.
+            try:
+                charts.reconcile_mode(tdir / "charts", not enabled("letta", config))
+            except Exception as error:
+                mode_error = type(error).__name__
             for name, letta_since in steps:
                 cfg = {**config, "LETTA_SINCE": letta_since or ""}
                 snap = export(cfg, [name], local=True, snapshot_dir=work / name)
@@ -94,10 +100,17 @@ def run(config, since=None, now=None):
             report["collector"] = {"errors": sorted(errors), "redacted_cells": sum(redacted.values())}
             atomic_json(tdir / "health.json", report)
             yesterday = rollup.recent_days(now, tz, 2)[1]
-            atomic_json(tdir / "digest.json", {**rollup.digest(db, yesterday), "generated_at": started, "overall": report["overall"]})
+            digest = rollup.digest(db, yesterday)
+            if not enabled("letta", config):
+                digest["letta"] = "unavailable"
+                for metric in ("steps", "failed_steps", "cache_hit_share"):
+                    digest["metrics"].pop(metric, None)
+            atomic_json(tdir / "digest.json", {**digest, "generated_at": started, "overall": report["overall"]})
             ok = not errors
             # After a failed collection, wait for a successful retry: the report is written once per day
             chart_error = daily_charts(db, now, tz, tdir, config, force=bool(since)) if ok else None
+            if mode_error:
+                errors["chart_mode"] = mode_error
             if chart_error:
                 errors["charts"] = chart_error
         except Exception as error:

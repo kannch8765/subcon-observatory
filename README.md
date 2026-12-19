@@ -77,3 +77,26 @@ Each snapshot has a `snapshot.json` (row and redaction counts per table, plus th
 
 - Weekly report delivery through the Subcon review bot
 - Swap the SSH export for a dedicated telemetry store once it exists
+
+### Detach the general collector
+
+Set `COLLECT_LETTA=0` in the collector config to exclude both PostgreSQL exporters, including
+backfills and explicit exports. Omission retains the legacy behavior. Check the read-only
+`observatory.collect --config FILE --plan` output before switching. Existing SQLite history
+and historical charts remain intact. Treat their Letta series as historical only.
+health.json marks Letta unavailable and skips its step and block checks. Store, backlog,
+whisper, deploy, recall log and configured offline CSV exports continue.
+
+Retention is an independent database writer. The switch does not stop it or suppress its
+age warning. Only after a verified final encrypted archive and an approved timer suspension
+also set `TRACE_RETENTION_SUSPENDED=1`. Remove that flag before resuming retention. Restore
+the previous collector settings only with a readable PG source. No schema migration.
+
+The store exporter requires a regular `memories.jsonl` ledger, including a valid
+zero-byte ledger. A missing ledger fails that exporter and flags collection health.
+Other exporters continue. Never create a ledger to bypass an unmounted store.
+
+Before exports, the collector annotates the currently published report when its
+generation mode differs from the configured mode. This also runs before the daily
+cutoff and on unsuccessful collections. The original day, timestamp and measurements
+stay unchanged. A mode annotation is not evidence of a successful collection.

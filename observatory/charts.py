@@ -9,7 +9,7 @@ can't show anything a snapshot couldn't.
 
 The collector calls `ensure()` once a day: TELEMETRY_DIR/charts/<day>/{report.html,metrics.json} + a `latest` link.
 """
-import argparse, collections, datetime, html, json, math, os, pathlib, re, shutil, zoneinfo
+import argparse, collections, datetime, html, json, math, os, pathlib, re, shutil, tempfile, zoneinfo
 
 from observatory import health
 from observatory.rollup import rows
@@ -363,7 +363,7 @@ def tiles(s):
     return '<div class="tiles">' + "".join(out) + "</div>"
 
 
-def build(db, tz, day, thresholds, generated_at=None):
+def build(db, tz, day, thresholds, generated_at=None, detached=False):
     """(report_html, metrics_dict) for the window ending on `day` (inclusive, local date)."""
     days = day_range(day, max(WINDOWS))
     scopes = load(db, days)
@@ -376,6 +376,8 @@ def build(db, tz, day, thresholds, generated_at=None):
         wd = days[-w:]
         figs = []
         for chart in CHARTS:
+            if detached and chart["id"] in {"steps", "failed_share", "cache", "tokens", "pg"}:
+                continue
             series = [(name, v[-w:]) for name, v in series_for(chart, metrics, n)]
             if not series or not any(x is not None for _, v in series for x in v):
                 figs.append(f'<figure class="chart"><figcaption>{E(chart["title"])}</figcaption><div class="empty">No data in this window yet</div></figure>')
@@ -394,18 +396,87 @@ def build(db, tz, day, thresholds, generated_at=None):
             "series": {scope: {m: v for m, v in ms.items() if any(x is not None for x in v)} for scope, ms in scopes.items()},
             "deploys": deploy_list, "summary": s,
             "thresholds": {name: {"warn": w, "alert": a} for name, (w, a) in thresholds.items()}}
+    if detached:
+        data["letta"] = "unavailable"
+        page = page.replace("<h1>", "<p>Letta unavailable at report generation. Step, token, cache and database figures are historical only.</p><h1>", 1)
     return page, data
 
 
-def ensure(db, tz, day, root, thresholds, keep_days=KEEP_DAYS, force=False):
-    """Write root/<day>/ once (or again with force), then publish `latest` and prune old days. True if written.
+MODE_NOTE = re.compile(r'<p data-collection-mode="(?:enabled|detached)">[^<]*</p>')
+
+
+def annotate_mode(page, html, detached, built_detached):
+    updated = MODE_NOTE.sub("", html)
+    if detached != built_detached:
+        mode = "detached" if detached else "enabled"
+        status = "Letta unavailable" if detached else "Letta collection enabled"
+        context = ("Report generation mode unknown." if built_detached is None else
+                   "This report was generated while Letta collection was disabled." if built_detached else
+                   "This report predates the switch. Letta figures are historical only.")
+        note = f'<p data-collection-mode="{mode}">{status}. {context}</p>'
+        if "<h1>" not in updated:
+            raise ValueError("unknown chart layout")
+        updated = updated.replace("<h1>", note + "<h1>", 1)
+    if updated != html:
+        replace_text(page, updated)
+
+
+def reconcile_mode(root, detached):
+    """Annotate the already published day without building or sealing another day."""
+    latest = root / "latest"
+    if not latest.is_symlink():
+        return
+    day = os.readlink(latest)
+    if not DAY_DIR.fullmatch(day) or (root / day).is_symlink():
+        raise ValueError("invalid latest chart target")
+    page, metrics = (root / day / name for name in ("report.html", "metrics.json"))
+    if page.is_symlink() or metrics.is_symlink():
+        raise ValueError("invalid chart files")
+    html = page.read_text()
+    try:
+        data = json.loads(metrics.read_text())
+        if not isinstance(data, dict) or data.get("day") != day or data.get("schema") != "subcon_charts_v1":
+            raise ValueError("invalid chart metrics")
+        built_detached = data.get("built_detached", data.get("letta") == "unavailable")
+        if type(built_detached) is not bool:
+            raise ValueError("invalid chart mode")
+    except (OSError, ValueError):
+        annotate_mode(page, html, detached, None)
+        raise
+    annotate_mode(page, html, detached, built_detached)
+    mode = "detached" if detached else "enabled"
+    if data.get("collection_mode", "detached" if built_detached else "enabled") != mode:
+        data["built_detached"] = built_detached
+        data["collection_mode"] = mode
+        if detached or built_detached:
+            data["letta"] = "unavailable"
+        else:
+            data.pop("letta", None)
+        replace_text(metrics, json.dumps(data, indent=1, sort_keys=True))
+
+
+def replace_text(path, text):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
+        tmp.write(text)
+    os.chmod(tmp.name, 0o644)
+    os.replace(tmp.name, path)
+
+
+def ensure(db, tz, day, root, thresholds, keep_days=KEEP_DAYS, force=False, detached=False):
+    """Write root/<day>/ once per mode (or again with force), then publish `latest` and prune old days. True if written.
     Publishing runs on every call, so a crash between the directory rename and the link swap heals on the next run."""
     root = pathlib.Path(root)
     out = root / day
     written = False
+    if not force and (out / "report.html").exists():
+        try:
+            cached = json.loads((out / "metrics.json").read_text())
+            force = not isinstance(cached, dict) or cached.get("built_detached", cached.get("letta") == "unavailable") != detached
+        except (OSError, ValueError):
+            force = True
     if force or not (out / "report.html").exists():
         root.mkdir(parents=True, exist_ok=True)
-        page, data = build(db, tz, day, thresholds)
+        page, data = build(db, tz, day, thresholds, detached=detached)
         tmp = root / f".{day}.{os.getpid()}.tmp"
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir()
@@ -454,7 +525,8 @@ def main():
     tz = zoneinfo.ZoneInfo(args.tz)
     day = args.day or (datetime.datetime.now(tz).date() - datetime.timedelta(days=1)).isoformat()
     db = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
-    ensure(db, tz, day, args.out, health.thresholds(load_config(args.config) if args.config else {}), force=True)
+    config = load_config(args.config) if args.config else {}
+    ensure(db, tz, day, args.out, health.thresholds(config), force=True, detached=config.get("COLLECT_LETTA") == "0")
     print(pathlib.Path(args.out) / day / "report.html")
 
 
