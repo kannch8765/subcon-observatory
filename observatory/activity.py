@@ -39,13 +39,42 @@ def query(config):
 
 
 def attempts():
-    raw = read(["/usr/sbin/nft", "-j", "list", "counter", "inet", "subcon_watch", "letta_syn"], stdin=subprocess.DEVNULL)
-    for item in json.loads(raw)["nftables"]:
-        if "counter" in item:
-            count = item["counter"]["packets"]
-            if type(count) is int and count >= 0:
-                return count
-    raise ValueError("counter unavailable")
+    """Require a dedicated live output chain and its actual counting expression in one dump."""
+    raw = read(["/usr/sbin/nft", "-j", "-n", "list", "table", "inet", "subcon_watch"],
+               stdin=subprocess.DEVNULL)
+    objects = json.loads(raw)["nftables"]
+    table, = [obj["table"] for obj in objects if "table" in obj]
+    if table["family"] != "inet" or table["name"] != "subcon_watch" or table.get("flags"):
+        raise ValueError("unexpected or inactive table")
+
+    def single(kind):
+        entry, = [obj[kind] for obj in objects if kind in obj]
+        if entry["family"] != "inet" or entry["table"] != "subcon_watch":
+            raise ValueError("wrong table")
+        return entry
+
+    chain = single("chain")
+    rule = single("rule")
+    counter = single("counter")
+    if (chain["type"] != "filter" or chain["hook"] != "output" or chain["prio"] != -150
+            or chain["policy"] != "accept" or rule["chain"] != chain["name"]
+            or counter["name"] != "letta_syn"):
+        raise ValueError("counter not attached to expected output chain")
+
+    port, flags, reference = rule["expr"]
+    dport = {"payload": {"protocol": "tcp", "field": "dport"}}
+    tcp_flags = {"payload": {"protocol": "tcp", "field": "flags"}}
+    if (port != {"match": {"op": "==", "left": dport, "right": 8283}}
+            or reference != {"counter": "letta_syn"}):
+        raise ValueError("unexpected destination or counter")
+    field, mask = flags["match"]["left"]["&"]
+    if (field != tcp_flags or mask not in (18, ["syn", "ack"], ["ack", "syn"], "0x12")
+            or flags["match"]["op"] != "==" or flags["match"]["right"] not in (2, "syn", "0x02")):
+        raise ValueError("unexpected SYN selector")
+    count = counter["packets"]
+    if type(count) is not int or count < 0:
+        raise ValueError("counter unavailable")
+    return count
 
 
 def sample(config, directory, stopped):

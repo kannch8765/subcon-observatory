@@ -18,7 +18,12 @@ a dedicated inet table subcon_watch, named counter letta_syn and output base cha
 Verify the rule is attached, persistent across reloads, and covers the consumers' namespace.
 It counts outbound SYN packets including retries to any destination on that port, even with
 no listener. No packet payloads or IPs. It cannot see existing connections or other namespaces.
-Recheck attachment after firewall changes. A detached rule can leave a readable idle counter.
+Each sample reads the dedicated table via nft -j -n list table inet subcon_watch.
+Require exactly one counter, one output base chain and one matching rule as above.
+A detached rule, additional rule, unexpected selector or unsupported JSON representation
+makes SYN observation unknown. Keep the last good baseline. Verify the actual host format
+before relying on quiet samples. A snapshot cannot establish continuous attachment between
+polls. Recheck after reloads and investigate coverage gaps separately.
 Do not flush or replace the host ruleset.
 
 The first sample establishes counts for one agent in one SQL statement and the host counter.
