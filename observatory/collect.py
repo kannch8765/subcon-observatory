@@ -74,6 +74,11 @@ def run(config, since=None, now=None):
         work = tdir / "work"
         shutil.rmtree(work, ignore_errors=True)
         try:
+            # Published availability must converge even before the daily cutoff or on exporter failure.
+            try:
+                charts.reconcile_mode(tdir / "charts", not enabled("letta", config))
+            except Exception as error:
+                errors["chart_mode"] = type(error).__name__
             for name, letta_since in steps:
                 cfg = {**config, "LETTA_SINCE": letta_since or ""}
                 snap = export(cfg, [name], local=True, snapshot_dir=work / name)
@@ -102,7 +107,7 @@ def run(config, since=None, now=None):
             atomic_json(tdir / "digest.json", {**digest, "generated_at": started, "overall": report["overall"]})
             ok = not errors
             # After a failed collection, wait for a successful retry: the report is written once per day
-            chart_error = daily_charts(db, now, tz, tdir, config, force=bool(since)) if ok else None
+            chart_error = daily_charts(db, now, tz, tdir, config, force=bool(since)) if not (errors.keys() - {"chart_mode"}) else None
             if chart_error:
                 errors["charts"] = chart_error
         except Exception as error:

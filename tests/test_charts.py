@@ -156,3 +156,27 @@ def test_same_day_mode_switch_rebuilds_cached_report(tmp_path):
         assert charts.ensure(db, TZ, "2026-10-18", root, {}, detached=detached)
         assert ("Letta unavailable" in (root / "latest/report.html").read_text()) == detached
         assert not charts.ensure(db, TZ, "2026-10-18", root, {}, detached=detached)
+
+
+def test_visible_mode_before_cutoff_and_on_failure(deployment, tmp_path, monkeypatch):
+    from tests.test_collect import failing_export
+    cfg = config_for(deployment, tmp_path)
+    first = datetime.datetime(2026, 10, 16, 7, tzinfo=TZ)
+    assert collect.run(cfg, now=first)[0]
+    root = tmp_path / "telemetry/charts"
+    page = root / "latest/report.html"
+    metrics = root / "latest/metrics.json"
+    original = json.loads(metrics.read_text())
+    assert "Letta unavailable" not in page.read_text()
+    early = first + datetime.timedelta(hours=22)
+    detached = dict(cfg, COLLECT_LETTA="0")
+    assert collect.run(detached, now=early)[0]
+    assert "Letta unavailable" in page.read_text()
+    assert json.loads(metrics.read_text())["letta"] == "unavailable"
+    assert collect.run(cfg, now=early + datetime.timedelta(minutes=5))[0]
+    assert "Letta unavailable" not in page.read_text()
+    monkeypatch.setattr(collect, "export", failing_export)
+    assert not collect.run(detached, now=early + datetime.timedelta(hours=2))[0]
+    assert "Letta unavailable" in page.read_text()
+    assert json.loads(metrics.read_text())["generated_at"] == original["generated_at"]
+    assert not (root / "2026-10-16").exists()

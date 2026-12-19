@@ -95,3 +95,8 @@ the previous collector settings only with a readable PG source. No schema migrat
 The store exporter requires a regular `memories.jsonl` ledger, including a valid
 zero-byte ledger. A missing ledger fails that exporter and flags collection health.
 Other exporters continue. Never create a ledger to bypass an unmounted store.
+
+Before exports, the collector annotates the currently published report when its
+generation mode differs from the configured mode. This also runs before the daily
+cutoff and on unsuccessful collections. The original day, timestamp and measurements
+stay unchanged. A mode annotation is not evidence of a successful collection.
