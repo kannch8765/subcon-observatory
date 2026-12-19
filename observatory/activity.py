@@ -18,7 +18,7 @@ TABLES = ("conversations", "runs", "steps")
 
 def read(cmd, **kwargs):
     return subprocess.check_output(cmd, timeout=10, stderr=subprocess.DEVNULL,
-                                   stdin=subprocess.DEVNULL, **kwargs)
+                                   **kwargs)
 
 
 def query(config):
@@ -31,7 +31,7 @@ def query(config):
     if config.get("LETTA_PG_LIBDIR"):
         env["LD_LIBRARY_PATH"] = config["LETTA_PG_LIBDIR"]
     result = read([config["LETTA_PSQL"], *shlex.split(config["LETTA_PG_ARGS"]),
-                   "-XAtw", "-v", "ON_ERROR_STOP=1", "-c", sql], env=env)
+                   "-XAtw", "-v", "ON_ERROR_STOP=1", "-f", "-"], env=env, input=(sql + ";\n").encode())
     counts = tuple(map(int, result.strip().split(b"|")))
     if len(counts) != len(TABLES) or min(counts) < 0:
         raise ValueError("invalid counts")
@@ -39,7 +39,7 @@ def query(config):
 
 
 def attempts():
-    raw = read(["/usr/sbin/nft", "-j", "list", "counter", "inet", "subcon_watch", "letta_syn"])
+    raw = read(["/usr/sbin/nft", "-j", "list", "counter", "inet", "subcon_watch", "letta_syn"], stdin=subprocess.DEVNULL)
     for item in json.loads(raw)["nftables"]:
         if "counter" in item:
             count = item["counter"]["packets"]
@@ -54,12 +54,18 @@ def sample(config, directory, stopped):
     scope = hashlib.sha256(config.get("LETTA_AGENT_ID", "").encode()).hexdigest()
     with (directory / "activity.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        previous = json.loads(path.read_bytes()) if path.exists() else {}
+        previous = {}
+        if path.exists():
+            previous = json.loads(path.read_bytes())
+            if (not isinstance(previous, dict)
+                    or not isinstance(previous.get("scope"), str)
+                    or not re.fullmatch("[a-f0-9]{64}", previous["scope"])
+                    or not isinstance(previous.get("last"), dict)
+                    or any(k not in (*TABLES, "syn") or type(v) is not int or v < 0
+                           for k, v in previous["last"].items())
+                    or len(set(previous["last"]).intersection(TABLES)) not in (0, len(TABLES))):
+                raise ValueError("invalid activity baseline")
         last = previous.get("last", {})
-        if stopped:
-            scope = previous.get("scope", scope)
-        elif previous.get("scope") != scope:
-            last = {k: v for k, v in last.items() if k == "syn"}
         current = dict.fromkeys((*TABLES, "syn"))
         errors = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError)
         if not stopped:
@@ -67,6 +73,11 @@ def sample(config, directory, stopped):
                 current.update(zip(TABLES, query(config)))
             except errors:
                 pass
+        # Change agent scope only when a new SQL sample actually succeeded.
+        if current["runs"] is None:
+            scope = previous.get("scope", scope)
+        elif previous.get("scope") != scope:
+            last = {k: v for k, v in last.items() if k == "syn"}
         try:
             current["syn"] = attempts()
         except errors:

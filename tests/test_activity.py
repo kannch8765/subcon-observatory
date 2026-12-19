@@ -14,7 +14,8 @@ def test_read_only_and_outages(tmp_path, monkeypatch):
         assert kw["timeout"] and kw["stderr"] == subprocess.DEVNULL
         if cmd[0] == "fake":
             assert "default_transaction_read_only=on" in kw["env"]["PGOPTIONS"]
-            assert cmd[-1].count("agent_id = 'agent-demo'") == 3
+            assert "agent-demo" not in str(cmd)
+            assert kw["input"].count(b"agent_id = 'agent-demo'") == 3
             return b"1|2|3\n"
         assert cmd[1:4] == ["-j", "list", "counter"]
         return b'{"nftables":[{"counter":{"packets":17}}]}'
@@ -57,3 +58,22 @@ def test_stopped_keeps_syn_baseline_after_credential_removal(tmp_path, monkeypat
     activity.sample({"LETTA_AGENT_ID": "agent-demo"}, tmp_path, False)
     monkeypatch.setattr(activity, "attempts", lambda: 13)
     assert activity.sample({}, tmp_path, True)["alerts"] == ["syn"]
+
+
+def test_unconfigured_gap_and_invalid_state(tmp_path, monkeypatch):
+    cfg = {"LETTA_AGENT_ID": "agent-demo"}
+    monkeypatch.setattr(activity, "attempts", lambda: 10)
+    def query(config):
+        if not config:
+            raise KeyError()
+        return (1, 2, 3)
+    monkeypatch.setattr(activity, "query", query)
+    activity.sample(cfg, tmp_path, False)
+    assert activity.sample({}, tmp_path, False)["status"] == "unknown"
+    monkeypatch.setattr(activity, "query", lambda _: (1, 3, 3))
+    assert activity.sample(cfg, tmp_path, False)["alerts"] == ["runs"]
+    path = tmp_path / "activity.json"
+    path.write_text("{}")
+    with pytest.raises(ValueError):
+        activity.sample(cfg, tmp_path, False)
+    assert path.read_text() == "{}"
