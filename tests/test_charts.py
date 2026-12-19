@@ -180,3 +180,15 @@ def test_visible_mode_before_cutoff_and_on_failure(deployment, tmp_path, monkeyp
     assert "Letta unavailable" in page.read_text()
     assert json.loads(metrics.read_text())["generated_at"] == original["generated_at"]
     assert not (root / "2026-10-16").exists()
+
+
+def test_mode_publish_error_is_not_an_exporter_failure(deployment, tmp_path, monkeypatch):
+    cfg = config_for(deployment, tmp_path)
+    def broken(*args):
+        raise OSError("fixture")
+    monkeypatch.setattr(charts, "reconcile_mode", broken)
+    ok, _, errors = collect.run(cfg, now=NOW)
+    assert ok and errors["chart_mode"] == "OSError"
+    health_report = json.loads((tmp_path / "telemetry/health.json").read_text())
+    assert health_report["collector"]["errors"] == []
+    assert health_report["last_success_at"] == NOW.isoformat()

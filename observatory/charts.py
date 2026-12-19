@@ -9,9 +9,8 @@ can't show anything a snapshot couldn't.
 
 The collector calls `ensure()` once a day: TELEMETRY_DIR/charts/<day>/{report.html,metrics.json} + a `latest` link.
 """
-import argparse, collections, datetime, html, json, math, os, pathlib, re, shutil, zoneinfo
+import argparse, collections, datetime, html, json, math, os, pathlib, re, shutil, tempfile, zoneinfo
 
-import tempfile
 from observatory import health
 from observatory.rollup import rows
 from observatory.telemetry import parse_ts
@@ -404,7 +403,7 @@ def build(db, tz, day, thresholds, generated_at=None, detached=False):
 
 
 MODE_NOTE = '<p data-collection-mode="detached">Letta unavailable. This report predates the switch. Letta figures are historical only.</p>'
-ATTACHED_NOTE = '<p data-collection-mode="enabled">Letta collection enabled. This report was built without Letta data.</p>'
+ATTACHED_NOTE = '<p data-collection-mode="enabled">Letta collection enabled. This report was generated while Letta collection was disabled.</p>'
 
 
 def reconcile_mode(root, detached):
@@ -419,7 +418,14 @@ def reconcile_mode(root, detached):
     if page.is_symlink() or metrics.is_symlink():
         raise ValueError("invalid chart files")
     html = page.read_text()
-    data = json.loads(metrics.read_text())
+    try:
+        data = json.loads(metrics.read_text())
+        if not isinstance(data, dict):
+            raise ValueError("invalid chart metrics")
+    except (OSError, ValueError):
+        if detached and MODE_NOTE not in html:
+            replace_text(page, MODE_NOTE + html)
+        raise
     built_detached = data.get("built_detached", data.get("letta") == "unavailable")
     note = "" if detached == built_detached else (MODE_NOTE if detached else ATTACHED_NOTE)
     updated = html.replace(MODE_NOTE, "").replace(ATTACHED_NOTE, "")
