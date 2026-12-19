@@ -189,6 +189,11 @@ def test_detached_collection_without_postgres(deployment, tmp_path):
         assert report["info"]["letta"] == "unavailable"
         return {c["name"] for c in report["checks"]}
     assert "trace_retention_last_ok_age_h" in checks()
+    assert not {"blocks_over_limit", "letta_failed_step_share_24h"} & checks()
+    charts = path.parent / "charts" / "latest"
+    assert "Letta unavailable" in (charts / "report.html").read_text()
+    assert json.loads((charts / "metrics.json").read_text())["letta"] == "unavailable"
+    assert json.loads((path.parent / "digest.json").read_text())["letta"] == "unavailable"
     assert collect.run(dict(cfg, TRACE_RETENTION_SUSPENDED="1"), now=NOW)[0]
     assert not {"blocks_over_limit", "letta_failed_step_share_24h", "trace_retention_last_ok_age_h"} & checks()
     assert "letta" in export.default_exporters(deployment)

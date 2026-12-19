@@ -54,7 +54,7 @@ def daily_charts(db, now, tz, tdir, config, force=False):
         if now.astimezone(tz).hour < int(config.get("CHARTS_AFTER_HOUR") or 6) and not force:
             return None
         charts.ensure(db, tz, rollup.recent_days(now, tz, 2)[1], tdir / "charts", health.thresholds(config),
-                      keep_days=int(config.get("CHARTS_KEEP_DAYS", charts.KEEP_DAYS)), force=force)
+                      keep_days=int(config.get("CHARTS_KEEP_DAYS", charts.KEEP_DAYS)), force=force, detached=not enabled("letta", config))
     except Exception as error:  # the report is a nice-to-have; telemetry and health must still land
         return f"{type(error).__name__}: {error}"
     return None
@@ -94,7 +94,12 @@ def run(config, since=None, now=None):
             report["collector"] = {"errors": sorted(errors), "redacted_cells": sum(redacted.values())}
             atomic_json(tdir / "health.json", report)
             yesterday = rollup.recent_days(now, tz, 2)[1]
-            atomic_json(tdir / "digest.json", {**rollup.digest(db, yesterday), "generated_at": started, "overall": report["overall"]})
+            digest = rollup.digest(db, yesterday)
+            if not enabled("letta", config):
+                digest["letta"] = "unavailable"
+                for metric in ("steps", "failed_steps", "cache_hit_share"):
+                    digest["metrics"].pop(metric, None)
+            atomic_json(tdir / "digest.json", {**digest, "generated_at": started, "overall": report["overall"]})
             ok = not errors
             # After a failed collection, wait for a successful retry: the report is written once per day
             chart_error = daily_charts(db, now, tz, tdir, config, force=bool(since)) if ok else None

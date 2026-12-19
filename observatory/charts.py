@@ -363,7 +363,7 @@ def tiles(s):
     return '<div class="tiles">' + "".join(out) + "</div>"
 
 
-def build(db, tz, day, thresholds, generated_at=None):
+def build(db, tz, day, thresholds, generated_at=None, detached=False):
     """(report_html, metrics_dict) for the window ending on `day` (inclusive, local date)."""
     days = day_range(day, max(WINDOWS))
     scopes = load(db, days)
@@ -376,6 +376,8 @@ def build(db, tz, day, thresholds, generated_at=None):
         wd = days[-w:]
         figs = []
         for chart in CHARTS:
+            if detached and chart["id"] in {"steps", "failed_share", "cache", "tokens", "pg"}:
+                continue
             series = [(name, v[-w:]) for name, v in series_for(chart, metrics, n)]
             if not series or not any(x is not None for _, v in series for x in v):
                 figs.append(f'<figure class="chart"><figcaption>{E(chart["title"])}</figcaption><div class="empty">No data in this window yet</div></figure>')
@@ -394,10 +396,13 @@ def build(db, tz, day, thresholds, generated_at=None):
             "series": {scope: {m: v for m, v in ms.items() if any(x is not None for x in v)} for scope, ms in scopes.items()},
             "deploys": deploy_list, "summary": s,
             "thresholds": {name: {"warn": w, "alert": a} for name, (w, a) in thresholds.items()}}
+    if detached:
+        data["letta"] = "unavailable"
+        page = page.replace("<h1>", "<p>Letta unavailable. Step, token, cache and database figures are historical only.</p><h1>", 1)
     return page, data
 
 
-def ensure(db, tz, day, root, thresholds, keep_days=KEEP_DAYS, force=False):
+def ensure(db, tz, day, root, thresholds, keep_days=KEEP_DAYS, force=False, detached=False):
     """Write root/<day>/ once (or again with force), then publish `latest` and prune old days. True if written.
     Publishing runs on every call, so a crash between the directory rename and the link swap heals on the next run."""
     root = pathlib.Path(root)
@@ -405,7 +410,7 @@ def ensure(db, tz, day, root, thresholds, keep_days=KEEP_DAYS, force=False):
     written = False
     if force or not (out / "report.html").exists():
         root.mkdir(parents=True, exist_ok=True)
-        page, data = build(db, tz, day, thresholds)
+        page, data = build(db, tz, day, thresholds, detached=detached)
         tmp = root / f".{day}.{os.getpid()}.tmp"
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir()
@@ -454,7 +459,8 @@ def main():
     tz = zoneinfo.ZoneInfo(args.tz)
     day = args.day or (datetime.datetime.now(tz).date() - datetime.timedelta(days=1)).isoformat()
     db = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
-    ensure(db, tz, day, args.out, health.thresholds(load_config(args.config) if args.config else {}), force=True)
+    config = load_config(args.config) if args.config else {}
+    ensure(db, tz, day, args.out, health.thresholds(config), force=True, detached=config.get("COLLECT_LETTA") == "0")
     print(pathlib.Path(args.out) / day / "report.html")
 
 
