@@ -131,12 +131,18 @@ def check(db, now, config, collector_errors=(), last_success_at=None):
     measured["collector_failed_exporters"] = len(collector_errors)
     last_ok = parse_ts(last_success_at)
     measured["collector_last_success_age_h"] = (now - last_ok).total_seconds() / 3600 if last_ok else None
-    retention_age = trace_retention_age_h(config.get("TELEMETRY_DIR"), now)
+    detached = config.get("COLLECT_LETTA") == "0"
+    suspended = detached and config.get("TRACE_RETENTION_SUSPENDED") == "1"
+    retention_age = None if suspended else trace_retention_age_h(config.get("TELEMETRY_DIR"), now)
     untrusted = retention_age == UNTRUSTED_CLOCK
     measured["trace_retention_last_ok_age_h"] = None if untrusted else retention_age
     forced = {"trace_retention_last_ok_age_h": "warn"} if untrusted else {}
     checks = []
     for name, (warn, alert) in thresholds(config).items():
+        if detached and name in ("blocks_over_limit", "letta_failed_step_share_24h"):
+            continue
+        if suspended and name == "trace_retention_last_ok_age_h":
+            continue
         value = measured.get(name)
         lvl = forced.get(name) or ("alert" if value is None and name in NONE_IS_ALERT else level(value, warn, alert))
         checks.append({"name": name, "level": lvl, "value": round(value, 4) if isinstance(value, float) else value,
@@ -144,5 +150,7 @@ def check(db, now, config, collector_errors=(), last_success_at=None):
     overall = max((c["level"] for c in checks), key=LEVELS.index, default="ok")
     return {"schema": "subcon_health_v1", "generated_at": now.isoformat(), "last_success_at": last_success_at,
             "overall": overall, "checks": checks,
-            "info": {"unresolved_intents": measured["unresolved_intents"],
+            "info": {**({"letta": "unavailable"} if detached else {}),
+                     **({"trace_retention": "suspended"} if suspended else {}),
+                     "unresolved_intents": measured["unresolved_intents"],
                      **({"trace_retention_clock": UNTRUSTED_CLOCK} if untrusted else {})}}

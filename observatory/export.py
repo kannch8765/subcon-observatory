@@ -23,9 +23,13 @@ EXPORTERS = {
 LOCAL_EXPORTERS = {"opencode"}  # inputs live on this machine, not the server
 
 
+def enabled(name, config):
+    return name not in ("letta", "letta_traces") or config.get("COLLECT_LETTA") != "0"
+
+
 def default_exporters(config):
     """Everything except letta_traces (GBs: opt in with --only), and opencode only when configured."""
-    return [name for name in EXPORTERS if name != "letta_traces" and (name != "opencode" or config.get("OPENCODE_CSV_GLOBS"))]
+    return [name for name in EXPORTERS if enabled(name, config) and name != "letta_traces" and (name != "opencode" or config.get("OPENCODE_CSV_GLOBS"))]
 
 
 def load_config(path):
@@ -47,6 +51,8 @@ def build_script(name, config):
 
 
 def run_exporter(name, config, local=False):
+    if not enabled(name, config):
+        raise ValueError("Letta exports disabled")
     cmd = [sys.executable, "-I", "-"] if local or name in LOCAL_EXPORTERS else ["ssh", config["SSH_HOST"], "python3", "-I", "-"]
     proc = subprocess.run(cmd, input=build_script(name, config).encode(), capture_output=True)
     sys.stderr.write(proc.stderr.decode(errors="replace"))

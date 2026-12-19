@@ -12,7 +12,7 @@ TELEMETRY_DIR/charts/<yesterday>/{report.html,metrics.json}; a chart failure is 
 import argparse, datetime, fcntl, json, os, pathlib, shutil, sys, zoneinfo
 
 from observatory import charts, health, rollup, telemetry
-from observatory.export import EXPORTERS, export, load_config
+from observatory.export import EXPORTERS, enabled, export, load_config
 
 ALWAYS = ["store", "whispers", "backlog", "recall_log", "deploy", "letta"]
 ROLLUP_DAYS = 3
@@ -30,8 +30,8 @@ def plan(config, since, db=None):
             return f"<newest {table}.created_at - 1 day>"
         return telemetry.since_day(telemetry.max_value(db, table, "created_at"))
 
-    steps = [(name, bound("letta_steps") if name == "letta" else None) for name in ALWAYS]
-    if config.get("COLLECT_TRACES", "1") != "0":
+    steps = [(name, bound("letta_steps") if name == "letta" else None) for name in ALWAYS if enabled(name, config)]
+    if enabled("letta_traces", config) and config.get("COLLECT_TRACES", "1") != "0":
         traces_since = bound("letta_traces")
         if traces_since:  # never an unbounded provider_traces read: the first one needs --since
             steps.append(("letta_traces", traces_since))
