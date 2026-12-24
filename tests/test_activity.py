@@ -48,6 +48,39 @@ def test_flat_detached_counter_is_unknown_even_after_stop(tmp_path, monkeypatch,
     assert report["last"]["syn"] == 17
 
 
+# The SYN selector as nftables 1.0.9 prints it on the host (`nft -j -n`): the mask as a list of numbers.
+HOST_SELECTOR = {"match": {"op": "==", "left": {"&": [{"payload": {"protocol": "tcp", "field": "flags"}}, [2, 16]]}, "right": 2}}
+
+
+@pytest.mark.parametrize("mask", [18, "0x12", ["syn", "ack"], ["ack", "syn"], [2, 16], [16, 2], ["syn", 16]])
+@pytest.mark.parametrize("right", [2, "syn", "0x02"])
+def test_syn_ack_mask_in_every_spelling_is_accepted(monkeypatch, mask, right):
+    rules = firewall()
+    rules[3]["rule"]["expr"][1] = {"match": {"op": "==", "left": {"&": [{"payload": {"protocol": "tcp", "field": "flags"}}, mask]}, "right": right}}
+    monkeypatch.setattr(activity, "read", lambda *a, **kw: json.dumps({"nftables": rules}).encode())
+    assert activity.attempts() == 17
+
+
+def test_the_host_dump_is_accepted(monkeypatch):
+    rules = firewall()
+    rules[3]["rule"]["expr"][1] = HOST_SELECTOR
+    monkeypatch.setattr(activity, "read", lambda *a, **kw: json.dumps({"nftables": rules}).encode())
+    assert activity.attempts() == 17
+
+
+@pytest.mark.parametrize("mask, right", [
+    ([2], 2), ([2, 4], 2), ([2, 16, 4], 2), ([2, 2, 16], 2), ([8, 8, 2], 2), ([1, 1, 16], 2), ([18], 2), ([], 2), ([2, "bogus"], 2), ([True, 16], 2),
+    (16, 2), (22, 2), ("0x16", 2), ("syn", 2), ("0x012", 2), (True, 2),
+    ([2, 16], 16), ([2, 16], 18), ([2, 16], [2, 16]), ([2, 16], "ack"), ([2, 16], None),
+])
+def test_any_other_selector_is_refused(monkeypatch, mask, right):
+    rules = firewall()
+    rules[3]["rule"]["expr"][1] = {"match": {"op": "==", "left": {"&": [{"payload": {"protocol": "tcp", "field": "flags"}}, mask]}, "right": right}}
+    monkeypatch.setattr(activity, "read", lambda *a, **kw: json.dumps({"nftables": rules}).encode())
+    with pytest.raises(ValueError, match="unexpected SYN selector"):
+        activity.attempts()
+
+
 def test_read_only_and_outages(tmp_path, monkeypatch):
     cfg = dict(LETTA_AGENT_ID="agent-demo", LETTA_PSQL="fake", LETTA_PG_ARGS="-h localhost")
     calls = []

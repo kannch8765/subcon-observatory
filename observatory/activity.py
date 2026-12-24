@@ -14,6 +14,29 @@ import tempfile
 from observatory.export import load_config
 
 TABLES = ("conversations", "runs", "steps")
+TCP_FLAGS = {"fin": 1, "syn": 2, "rst": 4, "psh": 8, "ack": 16, "urg": 32, "ecn": 64, "cwr": 128}
+SYN, SYN_ACK = TCP_FLAGS["syn"], TCP_FLAGS["syn"] | TCP_FLAGS["ack"]
+
+
+def flag_bits(value):
+    """The TCP flag bits one nft JSON spelling stands for, or None if it is not a plain spelling.
+
+    nft prints a flag value as a number (18), a hex string ("0x12"), a name ("syn") or, depending on the version, a
+    list of single flags by number or name ([2, 16], ["syn", "ack"]; nftables 1.0.9 prints the list of numbers).
+    """
+    if type(value) is int:
+        return value if 0 <= value <= 0xFF else None
+    if isinstance(value, str):
+        if value in TCP_FLAGS:
+            return TCP_FLAGS[value]
+        return int(value, 16) if re.fullmatch(r"0x[0-9a-fA-F]{1,2}", value) else None
+    if isinstance(value, list) and value:
+        bits = [TCP_FLAGS.get(v) if isinstance(v, str) else v if type(v) is int and v in TCP_FLAGS.values() else None
+                for v in value]
+        if None in bits or len(set(bits)) != len(bits):
+            return None
+        return sum(bits)
+    return None
 
 
 def read(cmd, **kwargs):
@@ -68,8 +91,8 @@ def attempts():
             or reference != {"counter": "letta_syn"}):
         raise ValueError("unexpected destination or counter")
     field, mask = flags["match"]["left"]["&"]
-    if (field != tcp_flags or mask not in (18, ["syn", "ack"], ["ack", "syn"], "0x12")
-            or flags["match"]["op"] != "==" or flags["match"]["right"] not in (2, "syn", "0x02")):
+    if (field != tcp_flags or flag_bits(mask) != SYN_ACK
+            or flags["match"]["op"] != "==" or flag_bits(flags["match"]["right"]) != SYN):
         raise ValueError("unexpected SYN selector")
     count = counter["packets"]
     if type(count) is not int or count < 0:
