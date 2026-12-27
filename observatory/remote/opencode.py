@@ -1,8 +1,7 @@
 # opencode gateway request logs: the console's per-request CSV download (there is no request-log API).
 # Runs locally (the CSVs are on this machine). Overlapping downloads are deduped by request id.
 # Dropped entirely: errorMessage, user agent, account/key/connection ids, geo, request/response headers,
-# metadata, attempts, policies. `sessionID` (= Letta conversation id) is hashed like the letta exporter,
-# so rows join to letta runs.conversation.
+# metadata, attempts, policies. `sessionID` is hashed with the shared sanitizer.
 # Config: OPENCODE_CSV_GLOBS
 import glob
 

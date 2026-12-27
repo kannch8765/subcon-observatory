@@ -1,5 +1,9 @@
 # Trace archive
 
+> **Letta retired.** The Letta database no longer exists. The archive and `--restore-day` stay readable and working;
+> `--plan`, `--archive`, `--delete` and `trace_retention` need a live Postgres and are kept only with their tests.
+> Nothing in the collector produces new Letta traces. The text below is the original design.
+
 Letta's `provider_traces` keeps the raw request and response of every LLM call. It is the biggest table in the Letta
 database and grows by about 100 MB a day. The owner's rule for removing data: **delete only what is also kept somewhere
 else, or what has already been analysed.** This archive is the "kept somewhere else" half, without loss.
@@ -284,6 +288,6 @@ python3 -E -s -m observatory.trace_retention --config <file> --archive-dir /var/
     --offsite-dir /var/lib/subcon-trace-offsite --age-recipient age1... --status <TELEMETRY_DIR>/trace_retention.json --dry-run
 ```
 
-It uses the same `LETTA_PSQL` / `LETTA_PG_ARGS` / `LETTA_PG_LIBDIR` settings as the exporters, in a read-only
+It reads its own `LETTA_PSQL` / `LETTA_PG_ARGS` / `LETTA_PG_LIBDIR` settings (no longer in `config.example.env`), in a read-only
 transaction; only `--delete`'s DELETE and VACUUM statements run in a session that may write. Run it at low priority
 (`nice -n 19 ionice -c3`); a full plan, a first archive or a full delete parses every old request once.

@@ -2,7 +2,7 @@
 
 Tables mirror the exporter CSVs (already sanitized), so nothing here can see more than a snapshot does.
 Columns are added automatically when an exporter grows one. Every table has a `_row` primary key:
-- upsert: the latest row per natural key wins (Letta steps, runs, memories, ...)
+- upsert: the latest row per natural key wins (memories, intents, requests, ...)
 - log:    append-only rows deduped by content (batches, outcomes, recall events, ...)
 - sample: point-in-time state keyed by the collect run (backlog per session per run = a time series)
 """
@@ -10,14 +10,6 @@ import csv, datetime, hashlib, pathlib, re, sqlite3
 
 # exporter/table -> (db table, mode, key columns, columns left out of a log row's identity)
 TABLES = {
-    "letta/steps": ("letta_steps", "upsert", ["step"], []),
-    "letta/runs": ("letta_runs", "upsert", ["run"], []),
-    "letta/messages": ("letta_messages", "upsert", ["message"], []),
-    "letta/blocks": ("letta_blocks", "upsert", ["block", "agent"], []),  # one row per block x agent link
-    "letta/block_history": ("letta_block_history", "log", [], []),
-    "letta/table_sizes": ("letta_table_sizes", "sample", ["relation"], []),  # one row per table per run
-    "letta_traces/traces": ("letta_traces", "upsert", ["trace"], []),
-    "letta_traces/tool_calls": ("letta_tool_calls", "upsert", ["trace", "ord"], []),
     "store/memories": ("memories", "upsert", ["mid"], []),
     "store/batches": ("batches", "log", [], []),
     "store/outcomes": ("outcomes", "log", [], []),
@@ -42,6 +34,7 @@ ID_COLUMNS = {"step", "run", "agent", "conversation", "message", "block", "trace
 def connect(path):
     db = sqlite3.connect(path, timeout=30)
     db.execute("pragma journal_mode=wal")
+    # letta_since / traces_since are no longer written; the columns stay so existing databases keep their shape
     db.execute("""create table if not exists collect_runs (started_at text primary key, finished_at text, ok integer,
                   letta_since text, traces_since text, rows text, redacted text, error text)""")
     db.execute("""create table if not exists daily_rollup (day text, scope text, metric text, value real,
@@ -103,21 +96,6 @@ def ingest_snapshot(db, snap, sampled_at):
         if name in TABLES:
             counts[name] = ingest_csv(db, name, path, sampled_at)
     return counts
-
-
-def max_value(db, table, column):
-    try:
-        return db.execute(f'select max("{column}") from "{table}"').fetchone()[0]
-    except sqlite3.OperationalError:  # table not created yet
-        return None
-
-
-def since_day(latest, overlap_days=1):
-    """ISO date `overlap_days` before the newest ingested timestamp (re-reading a day absorbs late rows), or None."""
-    if not latest:
-        return None
-    day = parse_ts(latest)
-    return (day - datetime.timedelta(days=overlap_days)).date().isoformat() if day else None
 
 
 def parse_ts(value):

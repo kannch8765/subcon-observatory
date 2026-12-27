@@ -3,40 +3,25 @@ recompute the daily rollup and write health.json + digest.json. Meant for a syst
 
     python3 -E -s -m observatory.collect --config /etc/subcon-observatory.env --plan    # what it would do, writes nothing
     python3 -E -s -m observatory.collect --config /etc/subcon-observatory.env           # one collect run
-    python3 -E -s -m observatory.collect --config ... --since 2026-08-01                # backfill (incl. letta_traces)
+    python3 -E -s -m observatory.collect --config ... --since 2026-08-01                # backfill from a date
 
-TELEMETRY_DIR is the only place it writes. Letta exports are incremental: each run re-reads from one day before the
-newest ingested row (or --since). Once a day (first fully successful run at or after CHARTS_AFTER_HOUR local, default 6) it writes
+TELEMETRY_DIR is the only place it writes. Once a day (first fully successful run at or after CHARTS_AFTER_HOUR local, default 6) it writes
 TELEMETRY_DIR/charts/<yesterday>/{report.html,metrics.json}; a chart failure is logged but never fails the run.
 """
 import argparse, datetime, fcntl, json, os, pathlib, shutil, sys, zoneinfo
 
 from observatory import charts, health, rollup, telemetry
-from observatory.export import EXPORTERS, enabled, export, load_config
+from observatory.export import EXPORTERS, export, load_config
 
-ALWAYS = ["store", "whispers", "backlog", "recall_log", "deploy", "letta"]
+ALWAYS = ["store", "whispers", "backlog", "recall_log", "deploy"]
 ROLLUP_DAYS = 3
 
 
-def plan(config, since, db=None):
-    """Exporters to run, each with the LETTA_SINCE it gets (None = full history).
-
-    With `db` (the run's own connection) the incremental watermark is resolved. Without it, as for `--plan`, the rule
-    is described instead: even a read-only open of a WAL database creates -wal/-shm files, and --plan writes nothing."""
-    def bound(table):
-        if since:
-            return since
-        if db is None:
-            return f"<newest {table}.created_at - 1 day>"
-        return telemetry.since_day(telemetry.max_value(db, table, "created_at"))
-
-    steps = [(name, bound("letta_steps") if name == "letta" else None) for name in ALWAYS if enabled(name, config)]
-    if enabled("letta_traces", config) and config.get("COLLECT_TRACES", "1") != "0":
-        traces_since = bound("letta_traces")
-        if traces_since:  # never an unbounded provider_traces read: the first one needs --since
-            steps.append(("letta_traces", traces_since))
+def plan(config, since=None, db=None):
+    """Exporters to run, in order. Every exporter reads its full (small) input each run."""
+    steps = list(ALWAYS)
     if config.get("OPENCODE_CSV_GLOBS"):
-        steps.append(("opencode", None))
+        steps.append("opencode")
     return steps
 
 
@@ -54,7 +39,7 @@ def daily_charts(db, now, tz, tdir, config, force=False):
         if now.astimezone(tz).hour < int(config.get("CHARTS_AFTER_HOUR") or 6) and not force:
             return None
         charts.ensure(db, tz, rollup.recent_days(now, tz, 2)[1], tdir / "charts", health.thresholds(config),
-                      keep_days=int(config.get("CHARTS_KEEP_DAYS", charts.KEEP_DAYS)), force=force, detached=not enabled("letta", config))
+                      keep_days=int(config.get("CHARTS_KEEP_DAYS", charts.KEEP_DAYS)), force=force)
     except Exception as error:  # the report is a nice-to-have; telemetry and health must still land
         return f"{type(error).__name__}: {error}"
     return None
@@ -74,15 +59,8 @@ def run(config, since=None, now=None):
         work = tdir / "work"
         shutil.rmtree(work, ignore_errors=True)
         try:
-            mode_error = None
-            # Published availability must converge even before the daily cutoff or on exporter failure.
-            try:
-                charts.reconcile_mode(tdir / "charts", not enabled("letta", config))
-            except Exception as error:
-                mode_error = type(error).__name__
-            for name, letta_since in steps:
-                cfg = {**config, "LETTA_SINCE": letta_since or ""}
-                snap = export(cfg, [name], local=True, snapshot_dir=work / name)
+            for name in steps:
+                snap = export(config, [name], local=True, snapshot_dir=work / name)
                 summary = json.loads((snap / "snapshot.json").read_text())["exporters"][name]
                 if "error" in summary:
                     errors[name] = summary["error"]
@@ -101,16 +79,10 @@ def run(config, since=None, now=None):
             atomic_json(tdir / "health.json", report)
             yesterday = rollup.recent_days(now, tz, 2)[1]
             digest = rollup.digest(db, yesterday)
-            if not enabled("letta", config):
-                digest["letta"] = "unavailable"
-                for metric in ("steps", "failed_steps", "cache_hit_share"):
-                    digest["metrics"].pop(metric, None)
             atomic_json(tdir / "digest.json", {**digest, "generated_at": started, "overall": report["overall"]})
             ok = not errors
             # After a failed collection, wait for a successful retry: the report is written once per day
             chart_error = daily_charts(db, now, tz, tdir, config, force=bool(since)) if ok else None
-            if mode_error:
-                errors["chart_mode"] = mode_error
             if chart_error:
                 errors["charts"] = chart_error
         except Exception as error:
@@ -119,7 +91,7 @@ def run(config, since=None, now=None):
         finally:
             db.execute("insert or replace into collect_runs values (?, ?, ?, ?, ?, ?, ?, ?)",
                        (started, datetime.datetime.now(datetime.timezone.utc).isoformat(), int(ok),
-                        dict(steps).get("letta"), dict(steps).get("letta_traces"), json.dumps(counts), json.dumps(redacted),
+                        None, None, json.dumps(counts), json.dumps(redacted),
                         json.dumps(errors) if errors else None))
             db.commit()
             db.close()
@@ -131,7 +103,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True)
     parser.add_argument("--plan", action="store_true", help="print what would run; write nothing")
-    parser.add_argument("--since", help="ISO date: backfill Letta (and letta_traces) from here")
+    parser.add_argument("--since", help="ISO date: recompute the rollup for every day from here")
     args = parser.parse_args()
     config = load_config(args.config)
     if "TELEMETRY_DIR" not in config:
@@ -140,9 +112,8 @@ def main():
     assert not unknown, unknown
     if args.plan:
         print(f"TELEMETRY_DIR={config['TELEMETRY_DIR']}")
-        for name, letta_since in plan(config, args.since):
-            note = " (skipped until a --since backfill has ingested traces)" if name == "letta_traces" and not args.since else ""
-            print(f"EXPORT {name}" + (f" since={letta_since}{note}" if name.startswith("letta") else ""))
+        for name in plan(config, args.since):
+            print(f"EXPORT {name}")
         print("RESULT=PLAN_OK")
         return
     ok, counts, errors = run(config, args.since)

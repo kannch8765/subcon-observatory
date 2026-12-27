@@ -1,14 +1,13 @@
 """Run the remote exporters and unpack their output into a new snapshot directory.
 
-    uv run python -m observatory.export                 # all exporters except letta_traces, via SSH_HOST
-    uv run python -m observatory.export --only store    # a subset (letta_traces is opt-in: GBs of payloads)
+    uv run python -m observatory.export                 # all exporters, via SSH_HOST
+    uv run python -m observatory.export --only store    # a subset
     uv run python -m observatory.export --local         # run on this machine (tests / dry runs)
     uv run python -m observatory.export --only opencode # downloaded opencode request-log CSVs (always local)
 """
 import argparse, datetime, io, json, pathlib, subprocess, sys, tarfile
 
 REMOTE = pathlib.Path(__file__).parent / "remote"
-LETTA_CONFIG = ["LETTA_PSQL", "LETTA_PG_ARGS", "LETTA_PG_LIBDIR", "LETTA_SINCE"]
 # exporter -> (config keys it receives, shared remote libs prepended after _sanitize.py)
 EXPORTERS = {
     "store": (["STORE_DIR"], []),
@@ -16,20 +15,14 @@ EXPORTERS = {
     "backlog": (["CLAUDE_HOME"], []),
     "recall_log": (["RECALL_LOG_GLOBS"], []),
     "deploy": (["DEPLOY_GIT_GLOBS"], []),
-    "letta": (LETTA_CONFIG, ["_letta"]),
-    "letta_traces": (LETTA_CONFIG, ["_letta"]),
     "opencode": (["OPENCODE_CSV_GLOBS"], []),
 }
 LOCAL_EXPORTERS = {"opencode"}  # inputs live on this machine, not the server
 
 
-def enabled(name, config):
-    return name not in ("letta", "letta_traces") or config.get("COLLECT_LETTA") != "0"
-
-
 def default_exporters(config):
-    """Everything except letta_traces (GBs: opt in with --only), and opencode only when configured."""
-    return [name for name in EXPORTERS if enabled(name, config) and name != "letta_traces" and (name != "opencode" or config.get("OPENCODE_CSV_GLOBS"))]
+    """Every exporter, opencode only when configured."""
+    return [name for name in EXPORTERS if name != "opencode" or config.get("OPENCODE_CSV_GLOBS")]
 
 
 def load_config(path):
@@ -51,8 +44,6 @@ def build_script(name, config):
 
 
 def run_exporter(name, config, local=False):
-    if not enabled(name, config):
-        raise ValueError("Letta exports disabled")
     cmd = [sys.executable, "-I", "-"] if local or name in LOCAL_EXPORTERS else ["ssh", config["SSH_HOST"], "python3", "-I", "-"]
     proc = subprocess.run(cmd, input=build_script(name, config).encode(), capture_output=True)
     sys.stderr.write(proc.stderr.decode(errors="replace"))
@@ -90,14 +81,11 @@ def main():
     parser.add_argument("--config", default="config.local.env")
     parser.add_argument("--only", help="comma-separated exporters: " + ",".join(EXPORTERS))
     parser.add_argument("--local", action="store_true", help="run exporters on this machine instead of over SSH")
-    parser.add_argument("--since", help="ISO date; overrides LETTA_SINCE for the letta* exporters")
     args = parser.parse_args()
     only = args.only.split(",") if args.only else None
     if only and (unknown := set(only) - set(EXPORTERS)):
         parser.error(f"unknown exporters: {', '.join(sorted(unknown))}")
     config = load_config(args.config)
-    if args.since:
-        config["LETTA_SINCE"] = args.since
     snap = export(config, only, args.local)
     print(snap)
 

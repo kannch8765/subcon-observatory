@@ -2,6 +2,11 @@
 
 Status: **collector implemented, not installed** (2026-10-15). Owner decisions below are folded in.
 
+> **Letta retired.** Letta no longer exists, so the collector has no Letta exporters, rollup metrics or health checks.
+> The sections below keep the original design notes; every Letta item in them is historical. Old `letta_*` tables in an
+> existing `telemetry.db` are left in place and no longer read, except `letta_traces`, which the trace archive's delete
+> rule reads.
+
 ## Goal
 
 Replace "Claude SSHes in and exports a snapshot" with a job on the server that
@@ -30,15 +35,12 @@ The observatory keeps working from a laptop over SSH exactly as now.
 
 ## Storage: `telemetry.db` (SQLite, WAL)
 
-Separate from the memory store and from Letta's database. Location:
+Separate from the memory store (and, historically, from Letta's database). Location:
 `TELEMETRY_DIR` (the only path the job may write).
 
 | table | key | source | notes |
 |---|---|---|---|
-| `letta_steps` | step | letta/steps | incremental by `created_at` (`LETTA_SINCE` = last ingested − 1 day) |
-| `letta_runs` | run | letta/runs | joins opencode `conversation` |
-| `letta_messages` | message | letta/messages | tool status / error templates only |
-| `letta_traces` | trace | letta_traces/traces | usage + finish reason; hourly incremental keeps it cheap |
+| `letta_*` (historical) | | no longer written | rows ingested before the retirement stay in the file |
 | `batches` | (bid, attempt, status) | store/batches | adds `retry_reasons` once the exporter reads it |
 | `outcomes`, `intents`, `intent_outcomes` | natural keys | store/* | |
 | `backlog_samples` | (sampled_at, session) | backlog | **time series**: one row per session per run |
@@ -59,8 +61,10 @@ Per day (server local time) × scope (`all`, `model:<id>`, `lane:async|sync`):
 - **Backlog:** sessions with gap > 2, lines past cursor (end-of-day sample).
 - **Intents:** captured, resolved, unresolved > 1 h, median capture→outcome lag.
 - **Whispers:** count, `ready_latency_ms` p50 / p90.
-- **Letta:** runs, steps, failed steps by `error_type`, LLM ms p50 / p90,
-  prompt / cached / reasoning / output tokens, cache-hit share, tool calls by name.
+- **Letta (historical):** runs, steps, token and database-size rows stay in `daily_rollup` exactly as they were; they
+  are no longer computed. A recomputation replaces only the metrics the current code owns (`rollup.OWNED_METRICS`
+  and `OWNED_PREFIXES`), so old rows of any other name are never deleted. They are not part of new reports.
+  A report built before the upgrade keeps its old charts and stays `latest` until the next day is sealed.
 - **Cost (when opencode CSVs exist):** requests, cost, cost on cache misses, `400` count.
 - **Recall:** calls, timeouts, latency p50 / p90 (after the log move).
 
@@ -76,9 +80,7 @@ Implemented in `observatory/health.py`; tested in `tests/test_collect.py`.
 | active session (transcript touched < 24 h) with cursor gap > 50 lines for > 1 h | — | any |
 | remember intent without outcome | > 1 h | > 24 h |
 | whisper `ready_latency_ms` p90, last 24 h | > 120 s | > 300 s |
-| Letta failed-step share, last 24 h | > 5 % | > 20 % |
-| disk used on the Letta / telemetry volume | > 80 % | > 90 % |
-| Letta block over its char limit (agents active in 24 h only) | any | — |
+| disk used on the telemetry volume | > 80 % | > 90 % |
 
 | collector: any exporter failed in this run | — | any |
 | collector: age of the last fully successful run (`last_success_at`) | > 2 h | > 26 h, or never |
@@ -110,16 +112,13 @@ PrivateTmp=no
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 IPAddressDeny=any
-# Letta Postgres only
 IPAddressAllow=localhost
 MemoryMax=512M
 RuntimeMaxSec=20min
 ```
 
 - `-E -s` instead of `-I`: `-I` would also drop the pinned checkout from `sys.path`, so `-m` could not import the package.
-- A dedicated non-root user was checked and needs permission changes (the Postgres client sits in a group-restricted
-  directory, and Letta needs a read-only role), so the sandboxed root unit is the smaller change.
-- Letta access stays read-only per transaction (`default_transaction_read_only=on`), as in the exporters.
+- A dedicated non-root user was checked and needs permission changes, so the sandboxed root unit is the smaller change.
 - The checkout is pinned to a reviewed commit; upgrades go through the same `--plan` / apply deploy pattern.
 - Alternative if you'd rather not run as root: a `subcon-telemetry` user + read ACLs + a read-only Postgres role. More moving parts.
 
@@ -159,7 +158,7 @@ runtime's PrivateTmp, so every restart wipes them.
    snapshots: per-day cost ($1.47 / $2.15 / $2.00), cache-hit share (88–91 %), backlog (21,202 lines) and the
    10-11 / 10-12 retry spike (73 % / 87 % retryable) match the hand analysis.
 2. **Owner approves the server plan** (unit, paths, pinned commit). `--plan` prints what it would read/write.
-3. One-time backfill: `--since 2026-08-01`, including `letta_traces` (expected minutes, at idle priority). A run with
+3. One-time backfill: `--since 2026-08-01`, at idle priority. A run with
    `--since` recomputes the rollup for every day from that date, not just the latest three.
 4. Enable the hourly timer. Compare the first rollup days against today's hand analysis
    (e.g. 10-12..10-15 cost $1.90/day, cache-hit share 89.6 %).

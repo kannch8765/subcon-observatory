@@ -6,6 +6,19 @@ from observatory.telemetry import parse_ts
 
 RESOLVED_INTENT = {"accepted", "duplicate", "permanently_rejected"}
 
+# Every metric `compute` makes: exact names, plus the families whose suffix comes from the data. `write` replaces only
+# these, so a row of any other name (a metric an older version computed) is never touched by a recomputation.
+OWNED_METRICS = frozenset({
+    "attempts", "completed", "retryable", "retryable_share", "whispers", "whisper_ready_ms_p50", "whisper_ready_ms_p90",
+    "intents_captured", "intents_resolved", "recall_calls", "recall_failures", "opencode_requests", "opencode_cost",
+    "opencode_prompt_tokens", "opencode_cache_read_tokens", "opencode_cache_hit_share", "opencode_miss_cost",
+    "backlog_sessions", "backlog_lines"})
+OWNED_PREFIXES = ("retry_reason:", "opencode_failed:")
+
+
+def owned(metric):
+    return metric in OWNED_METRICS or metric.startswith(OWNED_PREFIXES)
+
 
 class Row(dict):
     """A column an older snapshot didn't export reads as None instead of failing the whole metric."""
@@ -68,8 +81,6 @@ class Acc:
                 out.setdefault(key, {})[f"{metric}_p90"] = pct(values, 0.9)
         for metrics in out.values():  # derived shares
             for share, part, whole in (("retryable_share", "retryable", "attempts"),
-                                       ("failed_step_share", "failed_steps", "steps"),
-                                       ("cache_hit_share", "cached_tokens", "prompt_tokens"),
                                        ("opencode_cache_hit_share", "opencode_cache_read_tokens", "opencode_prompt_tokens")):
                 if metrics.get(whole):
                     metrics[share] = metrics.get(part, 0) / metrics[whole]
@@ -88,21 +99,6 @@ def compute(db, tz, days):
         for reason in (r["retry_reasons"] or "").split(">"):
             if reason:
                 acc.add(d, scopes, f"retry_reason:{reason}")
-    for r in rows(db, "select * from letta_steps"):
-        d = acc.day(r["created_at"])
-        if not d:
-            continue
-        scopes = ["all", f"model:{r['model']}"]
-        acc.add(d, scopes, "steps")
-        if r["status"] == "FAILED":
-            acc.add(d, scopes, "failed_steps")
-        for metric, column in (("prompt_tokens", "prompt_tokens"), ("cached_tokens", "cached_input_tokens"),
-                               ("reasoning_tokens", "reasoning_tokens"), ("output_tokens", "completion_tokens")):
-            acc.add(d, scopes, metric, num(r[column]))
-        acc.sample(d, scopes, "llm_ms", r["llm_request_ms"])
-    for r in rows(db, "select * from letta_runs"):
-        if d := acc.day(r["created_at"]):
-            acc.add(d, ["all"], "runs")
     for r in rows(db, "select * from whispers"):
         if d := acc.day(r["created_at"]):
             acc.add(d, ["all", f"whisper:{r['source'] or 'async'}"], "whispers")
@@ -136,11 +132,6 @@ def compute(db, tz, days):
         metrics = out.setdefault((d, "all"), {})
         metrics["backlog_sessions"] = sum(1 for g in gaps if g > 2)
         metrics["backlog_lines"] = sum(gaps)
-    for d, sample in last_samples(db, acc, "letta_table_sizes"):
-        metrics = out.setdefault((d, "all"), {})
-        for r in sample:
-            if isinstance(r["total_bytes"], (int, float)):
-                metrics[f"pg_bytes:{r['relation']}"] = r["total_bytes"]
     return out
 
 
@@ -174,15 +165,17 @@ def days_since(now, tz, since):
 
 def write(db, tz, days):
     metrics = compute(db, tz, days)
-    db.execute(f"delete from daily_rollup where day in ({', '.join('?' for _ in days)})", days)
+    # Only the metrics this code owns: one it owns with no data on a day loses its old row, as before; any other name stays.
+    old = db.execute(f"select day, scope, metric from daily_rollup where day in ({', '.join('?' for _ in days)})", days)
+    db.executemany("delete from daily_rollup where day = ? and scope = ? and metric = ?", [r for r in old.fetchall() if owned(r[2])])
     db.executemany("insert into daily_rollup (day, scope, metric, value) values (?, ?, ?, ?)",
                    [(d, s, m, v) for (d, s), ms in metrics.items() for m, v in ms.items() if v is not None])
     return sum(len(ms) for ms in metrics.values())
 
 
 DIGEST_METRICS = ["attempts", "retryable", "retryable_share", "backlog_sessions", "backlog_lines", "intents_captured",
-                  "intents_resolved", "whispers", "whisper_ready_ms_p50", "whisper_ready_ms_p90", "steps", "failed_steps",
-                  "cache_hit_share", "recall_calls", "recall_failures", "opencode_requests", "opencode_cost",
+                  "intents_resolved", "whispers", "whisper_ready_ms_p50", "whisper_ready_ms_p90",
+                  "recall_calls", "recall_failures", "opencode_requests", "opencode_cost",
                   "opencode_miss_cost"]
 
 
