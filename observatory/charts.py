@@ -12,7 +12,7 @@ The collector calls `ensure()` once a day: TELEMETRY_DIR/charts/<day>/{report.ht
 import argparse, collections, datetime, html, json, math, os, pathlib, re, shutil, zoneinfo
 
 from observatory import health
-from observatory.rollup import rows
+from observatory.rollup import owned, rows
 from observatory.telemetry import parse_ts
 
 WINDOWS = (30, 90)
@@ -48,12 +48,14 @@ def day_range(last_day, n):
 
 
 def load(db, days):
-    """{scope: {metric: [value per day]}} for scope `all` and per-model scopes."""
+    """{scope: {metric: [value per day]}} for scope `all` and per-model scopes. Only the metrics the rollup owns: rows of a
+    metric an older version computed stay in the database but are not part of the report or its `series`."""
     index = {d: i for i, d in enumerate(days)}
     out = collections.defaultdict(lambda: collections.defaultdict(lambda: [None] * len(days)))
     for r in rows(db, "select day, scope, metric, value from daily_rollup where day >= ? and day <= ? "
                       "and (scope = 'all' or scope like 'model:%')", (days[0], days[-1])):
-        out[r["scope"]][r["metric"]][index[r["day"]]] = r["value"]
+        if owned(r["metric"]):
+            out[r["scope"]][r["metric"]][index[r["day"]]] = r["value"]
     return out
 
 

@@ -59,6 +59,9 @@ def test_build_series_tiles_zones_and_deploys(tmp_path):
               (day, "all", "retryable_share", 0.4)]
     values += [(day, "all", f"retry_reason:r{i}", i) for i in range(1, 6)]
     values += [(day, "model:x", "attempts", 20), (day, "batch:batch", "attempts", 10)]
+    # rows an older version computed (made-up values): they stay in the database but are not part of a new report
+    values += [(day, "all", "steps", 50), (day, "all", "failed_steps", 5), (day, "all", "failed_step_share", 0.1),
+               (day, "all", "pg_bytes:_database", 4096), (day, "model:x", "prompt_tokens", 900), (day, "model:y", "steps", 3)]
     db = rollup_db(tmp_path, values)
     db.execute('create table deploy_reflog (_row text, checkout_idx, sha, "at", action)')
     db.execute("insert into deploy_reflog values ('a', 0, 'abc1234', '2026-10-17T15:30:00Z', 'reset')")  # 10-18 00:30 JST
@@ -68,6 +71,8 @@ def test_build_series_tiles_zones_and_deploys(tmp_path):
     assert list(reasons) == ["r5", "r4", "r3", "other"] and reasons["other"][-1] == 3  # top 3 + Other (r1 + r2)
     assert data["summary"]["last_7d"]["retryable_share"] == 0.4
     assert not any("letta" in m.lower() or m.startswith("pg_bytes") for m in data["series"]["all"])
+    assert not {"steps", "failed_steps", "failed_step_share"} & set(data["series"]["all"])
+    assert set(data["series"]["model:x"]) == {"attempts"}  # model:y had only an old metric
     assert "Letta" not in page
     assert set(data["series"]) == {"all", "model:x"}  # per-batch-prefix scopes stay out
     assert data["deploys"] == [{"day": day, "checkout": 0, "sha": "abc1234", "action": "reset"}]

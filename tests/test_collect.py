@@ -1,7 +1,7 @@
 """Collector end to end against the fake deployment from test_export: ingest, idempotence, rollup, health, no leaks."""
-import csv, datetime, json, sqlite3, sys
+import csv, datetime, json, sqlite3, sys, zoneinfo
 
-from observatory import collect, health, telemetry
+from observatory import collect, health, rollup, telemetry
 from tests.test_export import SECRETS, deployment  # noqa: F401  (fixture)
 
 NOW = datetime.datetime(2026, 10, 15, 12, 0, tzinfo=datetime.timezone.utc)
@@ -137,6 +137,63 @@ def test_backfill_recomputes_historical_days(deployment, tmp_path):
     db = sqlite3.connect(tmp_path / "telemetry" / "telemetry.db")
     day = dict(db.execute("select metric, value from daily_rollup where day = '2026-10-15' and scope = 'all'").fetchall())
     assert day["attempts"] == 1 and not any(m.startswith(("steps", "failed_steps")) for m in day)
+
+
+OLD_ROWS = [  # made-up values of metrics an older version computed; no current code makes them
+    ("2026-10-13", "all", "steps", 40.0), ("2026-10-14", "all", "failed_steps", 2.0),
+    ("2026-10-15", "all", "failed_step_share", 0.05), ("2026-10-15", "model:made-up", "prompt_tokens", 1234.0),
+    ("2026-10-15", "model:made-up", "cache_hit_share", 0.5), ("2026-10-15", "all", "pg_bytes:_database", 8192.0),
+    ("2026-10-02", "all", "pg_bytes:provider_traces", 1024.0)]
+
+
+def rollup_rows(db, where=""):
+    return db.execute(f"select day, scope, metric, value, typeof(value) from daily_rollup {where} order by 1, 2, 3").fetchall()
+
+
+def test_a_recomputation_replaces_only_the_metrics_it_owns(deployment, tmp_path):
+    config = config_for(deployment, tmp_path)
+    assert collect.run(config, since="2026-10-01", now=NOW)[0]
+    db = sqlite3.connect(tmp_path / "telemetry" / "telemetry.db")
+    db.executemany("insert into daily_rollup values (?, ?, ?, ?)", OLD_ROWS)
+    # owned metrics with a stale value: refreshed from the sources, or gone when the source has nothing that day
+    db.execute("update daily_rollup set value = 7 where day = '2026-10-15' and scope = 'all' and metric = 'attempts'")
+    db.execute("insert into daily_rollup values ('2026-10-15', 'all', 'whispers', 99)")  # no whisper in the sources
+    db.execute("insert into daily_rollup values ('2026-10-14', 'all', 'retry_reason:made_up', 3)")
+    db.commit()
+    old = rollup_rows(db, "where metric in ('steps', 'failed_steps', 'failed_step_share', 'prompt_tokens', "
+                          "'cache_hit_share') or metric like 'pg_bytes%'")
+    assert len(old) == len(OLD_ROWS)
+
+    for since in (None, "2026-10-01"):  # a normal collection (the last days), then a backfill from before every row
+        assert collect.run(config, since=since, now=NOW + datetime.timedelta(hours=1))[0]
+        assert rollup_rows(db, "where metric in ('steps', 'failed_steps', 'failed_step_share', 'prompt_tokens', "
+                               "'cache_hit_share') or metric like 'pg_bytes%'") == old
+        day = dict(db.execute("select metric, value from daily_rollup where day = '2026-10-15' and scope = 'all'").fetchall())
+        assert day["attempts"] == 1 and day["recall_calls"] >= 1 and "whispers" not in day
+        assert not db.execute("select 1 from daily_rollup where metric = 'retry_reason:made_up'").fetchall()
+
+
+def test_every_metric_compute_makes_is_owned():
+    db = sqlite3.connect(":memory:")
+    at = "2026-10-15T03:00:00Z"
+    db.execute("create table batches (status, finalized_at, batch_prefix, retry_reasons)")
+    db.executemany("insert into batches values (?, ?, 'made-up', ?)", [("completed", at, ""), ("retryable", at, "a>b")])
+    db.execute("create table whispers (created_at, source, ready_latency_ms)")
+    db.executemany("insert into whispers values (?, ?, 120)", [(at, None), (at, "sync")])
+    db.execute("create table intents (captured_at)")
+    db.execute("insert into intents values (?)", (at,))
+    db.execute("create table intent_outcomes (recorded_at, outcome)")
+    db.execute("insert into intent_outcomes values (?, 'accepted')", (at,))
+    db.execute("create table recall_events (ts, event)")
+    db.executemany("insert into recall_events values (?, ?)", [(at, "start"), (at, "failure")])
+    db.execute("create table opencode_requests (started_at, input_tokens, cache_read_tokens, cost, outcome, status_code)")
+    db.executemany("insert into opencode_requests values (?, ?, ?, 0.1, ?, 400)", [(at, 900, 100, "failed"), (at, 10, 90, "ok")])
+    db.execute("create table backlog_samples (sampled_at, transcript_found, transcript_msgs, last_processed_index)")
+    db.execute("insert into backlog_samples values (?, 1, 10, 2)", (at,))
+    made = {m for metrics in rollup.compute(db, zoneinfo.ZoneInfo("Asia/Tokyo"), ["2026-10-15"]).values() for m in metrics}
+    assert made >= rollup.OWNED_METRICS  # every source filled: each exact name is made at least once
+    assert {m for m in made if m.startswith(rollup.OWNED_PREFIXES)} == {"retry_reason:a", "retry_reason:b", "opencode_failed:400"}
+    assert all(rollup.owned(m) for m in made)
 
 
 def test_plan_does_not_touch_an_existing_database(deployment, tmp_path, monkeypatch):

@@ -61,7 +61,10 @@ Per day (server local time) × scope (`all`, `model:<id>`, `lane:async|sync`):
 - **Backlog:** sessions with gap > 2, lines past cursor (end-of-day sample).
 - **Intents:** captured, resolved, unresolved > 1 h, median capture→outcome lag.
 - **Whispers:** count, `ready_latency_ms` p50 / p90.
-- **Letta (historical):** runs, steps and token series stay in old `daily_rollup` rows; they are no longer computed.
+- **Letta (historical):** runs, steps, token and database-size rows stay in `daily_rollup` exactly as they were; they
+  are no longer computed. A recomputation replaces only the metrics the current code owns (`rollup.OWNED_METRICS`
+  and `OWNED_PREFIXES`), so old rows of any other name are never deleted. They are not part of new reports.
+  A report built before the upgrade keeps its old charts and stays `latest` until the next day is sealed.
 - **Cost (when opencode CSVs exist):** requests, cost, cost on cache misses, `400` count.
 - **Recall:** calls, timeouts, latency p50 / p90 (after the log move).
 

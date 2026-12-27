@@ -6,6 +6,19 @@ from observatory.telemetry import parse_ts
 
 RESOLVED_INTENT = {"accepted", "duplicate", "permanently_rejected"}
 
+# Every metric `compute` makes: exact names, plus the families whose suffix comes from the data. `write` replaces only
+# these, so a row of any other name (a metric an older version computed) is never touched by a recomputation.
+OWNED_METRICS = frozenset({
+    "attempts", "completed", "retryable", "retryable_share", "whispers", "whisper_ready_ms_p50", "whisper_ready_ms_p90",
+    "intents_captured", "intents_resolved", "recall_calls", "recall_failures", "opencode_requests", "opencode_cost",
+    "opencode_prompt_tokens", "opencode_cache_read_tokens", "opencode_cache_hit_share", "opencode_miss_cost",
+    "backlog_sessions", "backlog_lines"})
+OWNED_PREFIXES = ("retry_reason:", "opencode_failed:")
+
+
+def owned(metric):
+    return metric in OWNED_METRICS or metric.startswith(OWNED_PREFIXES)
+
 
 class Row(dict):
     """A column an older snapshot didn't export reads as None instead of failing the whole metric."""
@@ -152,7 +165,9 @@ def days_since(now, tz, since):
 
 def write(db, tz, days):
     metrics = compute(db, tz, days)
-    db.execute(f"delete from daily_rollup where day in ({', '.join('?' for _ in days)})", days)
+    # Only the metrics this code owns: one it owns with no data on a day loses its old row, as before; any other name stays.
+    old = db.execute(f"select day, scope, metric from daily_rollup where day in ({', '.join('?' for _ in days)})", days)
+    db.executemany("delete from daily_rollup where day = ? and scope = ? and metric = ?", [r for r in old.fetchall() if owned(r[2])])
     db.executemany("insert into daily_rollup (day, scope, metric, value) values (?, ?, ?, ?)",
                    [(d, s, m, v) for (d, s), ms in metrics.items() for m, v in ms.items() if v is not None])
     return sum(len(ms) for ms in metrics.values())
