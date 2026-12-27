@@ -19,20 +19,20 @@ def test_collect_end_to_end(deployment, tmp_path):
     config = config_for(deployment, tmp_path)
     ok, counts, errors = collect.run(config, since="2026-10-01", now=NOW)
     assert ok and not errors, errors
-    assert counts["store/batches"] == 1 and counts["letta/steps"] == 1 and counts["letta_traces/traces"] == 2
+    assert counts["store/batches"] == 1 and not any(k.startswith("letta") for k in counts)
     tdir = tmp_path / "telemetry"
     db = sqlite3.connect(tdir / "telemetry.db")
     assert db.execute("select retry_reasons from batches").fetchone()[0] == "turn_failed"
 
     rollup = dict(db.execute("select metric, value from daily_rollup where day = '2026-10-15' and scope = 'all'").fetchall())
     assert (rollup["attempts"], rollup["retryable"], rollup["retry_reason:turn_failed"]) == (1, 1, 1)
-    assert rollup["retryable_share"] == 1.0 and rollup["steps"] == 1 and rollup["failed_step_share"] == 1.0
+    assert rollup["retryable_share"] == 1.0
     assert rollup["backlog_lines"] == 2 and rollup["backlog_sessions"] == 0  # 5 transcript lines, cursor at index 2
 
     report = json.loads((tdir / "health.json").read_text())
     levels = {c["name"]: c["level"] for c in report["checks"]}
     assert report["schema"] == "subcon_health_v1" and report["overall"] == "alert"
-    assert levels["batch_retryable_share_24h"] == "alert" and levels["letta_failed_step_share_24h"] == "alert"
+    assert levels["batch_retryable_share_24h"] == "alert" and not any("letta" in n for n in levels)
     assert levels["stuck_active_sessions"] == "ok"
     digest = json.loads((tdir / "digest.json").read_text())
     assert digest["day"] == "2026-10-14" and digest["overall"] == "alert"  # digest = yesterday
@@ -40,7 +40,7 @@ def test_collect_end_to_end(deployment, tmp_path):
     # A second run is idempotent for upsert/log tables and adds one backlog sample
     ok, _, _ = collect.run(config, now=NOW + datetime.timedelta(hours=1))
     assert ok
-    assert count(db, "batches") == 1 and count(db, "letta_steps") == 1 and count(db, "outcomes") == 1
+    assert count(db, "batches") == 1 and count(db, "outcomes") == 1
     assert count(db, "backlog_samples") == 2 and count(db, "collect_runs") == 2
     assert not (tdir / "work").exists()
 
@@ -51,14 +51,11 @@ def test_collect_end_to_end(deployment, tmp_path):
                 assert secret.encode() not in data, f"{secret!r} leaked into {path.name}"
 
 
-def test_plan_never_reads_all_traces_without_since(deployment, tmp_path):
+def test_plan_lists_only_current_sources(deployment, tmp_path):
     config = config_for(deployment, tmp_path)
-    empty = telemetry.connect(tmp_path / "empty.db")
-    names = [name for name, _ in collect.plan(config, None, empty)]
-    assert "letta_traces" not in names and "opencode" in names
-    assert ("letta", None) in collect.plan(config, None, empty)  # nothing ingested yet: full (small) Letta metadata
-    assert ("letta_traces", "2026-08-01") in collect.plan(config, "2026-08-01")
-    assert ("letta", "2026-08-01") in collect.plan(config, "2026-08-01")
+    assert collect.plan(config, None) == ["store", "whispers", "backlog", "recall_log", "deploy", "opencode"]
+    assert collect.plan({k: v for k, v in config.items() if k != "OPENCODE_CSV_GLOBS"}) == collect.ALWAYS
+    assert not any("letta" in name for name in collect.plan(config, "2026-08-01"))
 
 
 def write_csv(path, rows):
@@ -116,7 +113,7 @@ def test_failed_exporters_never_publish_green_health(deployment, tmp_path, monke
     config = config_for(deployment, tmp_path)
     monkeypatch.setattr(collect, "export", failing_export)
     ok, _, errors = collect.run(config, now=NOW)
-    assert not ok and set(errors) >= {"store", "letta"}
+    assert not ok and set(errors) >= {"store", "whispers"}
     report = json.loads((tmp_path / "telemetry" / "health.json").read_text())
     levels = {c["name"]: c["level"] for c in report["checks"]}
     assert report["overall"] == "alert" and report["last_success_at"] is None
@@ -139,18 +136,7 @@ def test_backfill_recomputes_historical_days(deployment, tmp_path):
     assert collect.run(config, since="2026-10-01", now=later)[0]
     db = sqlite3.connect(tmp_path / "telemetry" / "telemetry.db")
     day = dict(db.execute("select metric, value from daily_rollup where day = '2026-10-15' and scope = 'all'").fetchall())
-    assert day["attempts"] == 1 and day["steps"] == 1
-
-
-def test_shared_block_keeps_every_agent_link(tmp_path):
-    db = telemetry.connect(tmp_path / "t.db")
-    write_csv(tmp_path / "blocks.csv", [{"block": "blk", "agent": "active", "label": "persona", "chars": 6000, "limit": 5000},
-                                        {"block": "blk", "agent": "zz-old", "label": "persona", "chars": 6000, "limit": 9000}])
-    write_csv(tmp_path / "steps.csv", [{"step": "s1", "agent": "active", "status": "COMPLETED", "created_at": "2026-10-15T11:00:00+00:00"}])
-    telemetry.ingest_csv(db, "letta/blocks", tmp_path / "blocks.csv", "s1")
-    telemetry.ingest_csv(db, "letta/steps", tmp_path / "steps.csv", "s1")
-    assert count(db, "letta_blocks") == 2
-    assert health.values(db, NOW, [])["blocks_over_limit"] == 1
+    assert day["attempts"] == 1 and not any(m.startswith(("steps", "failed_steps")) for m in day)
 
 
 def test_plan_does_not_touch_an_existing_database(deployment, tmp_path, monkeypatch):
@@ -163,46 +149,53 @@ def test_plan_does_not_touch_an_existing_database(deployment, tmp_path, monkeypa
     assert sqlite3.connect(tdir / "telemetry.db").execute("pragma journal_mode").fetchone()[0] == "wal"
     snapshot = lambda: {str(p.relative_to(tdir)): p.read_bytes() for p in tdir.rglob("*") if p.is_file()}
     before = snapshot()
-    steps = dict(collect.plan(config, None))
     monkeypatch.setattr(sys, "argv", ["collect", "--config", str(env), "--plan"])
     collect.main()
     after = snapshot()
-    assert after == before and steps["letta"].startswith("<newest")
+    assert after == before
 
 
-def test_detached_collection_without_postgres(deployment, tmp_path):
-    from observatory import export
-    import pytest
-    cfg = dict(config_for(deployment, tmp_path), COLLECT_LETTA="0",
-               LETTA_PSQL="/missing", COLLECT_TRACES="1")
-    assert not any(k.startswith("letta") for k in export.default_exporters(cfg))
-    for name in ("letta", "letta_traces"):
-        with pytest.raises(ValueError, match="disabled"):
-            export.run_exporter(name, cfg, local=True)
+def test_no_letta_configuration_is_a_clean_run(deployment, tmp_path):
+    """Letta is retired: a run with no Letta settings at all has no Letta source, check, warning or failure."""
+    cfg = config_for(deployment, tmp_path)
+    assert not any(k.startswith(("LETTA", "COLLECT_LETTA")) for k in cfg)
     for since in ("2026-10-01", None):
         ok, counts, errors = collect.run(cfg, since=since, now=NOW)
         assert ok and not errors
-        assert counts["store/batches"] and not any(k.startswith("letta") for k in counts)
-    path = tmp_path / "telemetry" / "health.json"
-    def checks():
-        report = json.loads(path.read_text())
-        assert report["info"]["letta"] == "unavailable"
-        return {c["name"] for c in report["checks"]}
-    assert "trace_retention_last_ok_age_h" in checks()
-    assert not {"blocks_over_limit", "letta_failed_step_share_24h"} & checks()
-    charts = path.parent / "charts" / "latest"
-    assert "Letta unavailable" in (charts / "report.html").read_text()
-    assert json.loads((charts / "metrics.json").read_text())["letta"] == "unavailable"
-    assert json.loads((path.parent / "digest.json").read_text())["letta"] == "unavailable"
-    assert collect.run(dict(cfg, TRACE_RETENTION_SUSPENDED="1"), now=NOW)[0]
-    assert not {"blocks_over_limit", "letta_failed_step_share_24h", "trace_retention_last_ok_age_h"} & checks()
-    assert "letta" in export.default_exporters(deployment)
+        assert counts["store/batches"] and not any("letta" in k for k in counts)
+    tdir = tmp_path / "telemetry"
+    report = json.loads((tdir / "health.json").read_text())
+    assert report["collector"]["errors"] == []
+    assert not any("letta" in c["name"] or c["name"] == "blocks_over_limit" for c in report["checks"])
+    assert "letta" not in report["info"]
+    assert all(c["level"] == "ok" or c["name"] == "batch_retryable_share_24h" for c in report["checks"]), report["checks"]
+    assert "trace_retention_last_ok_age_h" in {c["name"] for c in report["checks"]}
+    assert all(c["level"] == "ok" for c in report["checks"] if c["name"].startswith(("trace_retention", "collector_")))
+    digest = json.loads((tdir / "digest.json").read_text())
+    assert "letta" not in digest and not {"steps", "failed_steps", "cache_hit_share"} & set(digest["metrics"])
+    assert "Letta" not in (tdir / "charts/latest/report.html").read_text()
+    assert "letta" not in json.loads((tdir / "charts/latest/metrics.json").read_text())
+    # a pre-existing database that still holds old Letta tables is left alone and does not change the result
+    db = sqlite3.connect(tdir / "telemetry.db")
+    db.execute("create table letta_steps (step text, status text, created_at text)")
+    db.execute("insert into letta_steps values ('s', 'FAILED', '2026-10-15T00:00:00+00:00')")
+    db.commit()
+    db.close()
+    assert collect.run(cfg, now=NOW)[0]
+    assert not any("letta" in c["name"] for c in json.loads((tdir / "health.json").read_text())["checks"])
 
 
-def test_detached_empty_mount_is_not_a_healthy_store(deployment, tmp_path):
+def test_retention_suspended_drops_only_its_own_check(deployment, tmp_path):
+    cfg = dict(config_for(deployment, tmp_path), TRACE_RETENTION_SUSPENDED="1")
+    assert collect.run(cfg, now=NOW)[0]
+    names = {c["name"] for c in json.loads((tmp_path / "telemetry/health.json").read_text())["checks"]}
+    assert "trace_retention_last_ok_age_h" not in names and "collector_failed_exporters" in names
+
+
+def test_empty_mount_is_not_a_healthy_store(deployment, tmp_path):
     root = tmp_path / "mount"
     root.mkdir()
-    cfg = dict(config_for(deployment, tmp_path), STORE_DIR=str(root), COLLECT_LETTA="0")
+    cfg = dict(config_for(deployment, tmp_path), STORE_DIR=str(root))
     ok, counts, errors = collect.run(cfg, now=NOW)
     assert not ok and "store" in errors
     report = json.loads((tmp_path / "telemetry/health.json").read_text())

@@ -68,8 +68,6 @@ class Acc:
                 out.setdefault(key, {})[f"{metric}_p90"] = pct(values, 0.9)
         for metrics in out.values():  # derived shares
             for share, part, whole in (("retryable_share", "retryable", "attempts"),
-                                       ("failed_step_share", "failed_steps", "steps"),
-                                       ("cache_hit_share", "cached_tokens", "prompt_tokens"),
                                        ("opencode_cache_hit_share", "opencode_cache_read_tokens", "opencode_prompt_tokens")):
                 if metrics.get(whole):
                     metrics[share] = metrics.get(part, 0) / metrics[whole]
@@ -88,21 +86,6 @@ def compute(db, tz, days):
         for reason in (r["retry_reasons"] or "").split(">"):
             if reason:
                 acc.add(d, scopes, f"retry_reason:{reason}")
-    for r in rows(db, "select * from letta_steps"):
-        d = acc.day(r["created_at"])
-        if not d:
-            continue
-        scopes = ["all", f"model:{r['model']}"]
-        acc.add(d, scopes, "steps")
-        if r["status"] == "FAILED":
-            acc.add(d, scopes, "failed_steps")
-        for metric, column in (("prompt_tokens", "prompt_tokens"), ("cached_tokens", "cached_input_tokens"),
-                               ("reasoning_tokens", "reasoning_tokens"), ("output_tokens", "completion_tokens")):
-            acc.add(d, scopes, metric, num(r[column]))
-        acc.sample(d, scopes, "llm_ms", r["llm_request_ms"])
-    for r in rows(db, "select * from letta_runs"):
-        if d := acc.day(r["created_at"]):
-            acc.add(d, ["all"], "runs")
     for r in rows(db, "select * from whispers"):
         if d := acc.day(r["created_at"]):
             acc.add(d, ["all", f"whisper:{r['source'] or 'async'}"], "whispers")
@@ -136,11 +119,6 @@ def compute(db, tz, days):
         metrics = out.setdefault((d, "all"), {})
         metrics["backlog_sessions"] = sum(1 for g in gaps if g > 2)
         metrics["backlog_lines"] = sum(gaps)
-    for d, sample in last_samples(db, acc, "letta_table_sizes"):
-        metrics = out.setdefault((d, "all"), {})
-        for r in sample:
-            if isinstance(r["total_bytes"], (int, float)):
-                metrics[f"pg_bytes:{r['relation']}"] = r["total_bytes"]
     return out
 
 
@@ -181,8 +159,8 @@ def write(db, tz, days):
 
 
 DIGEST_METRICS = ["attempts", "retryable", "retryable_share", "backlog_sessions", "backlog_lines", "intents_captured",
-                  "intents_resolved", "whispers", "whisper_ready_ms_p50", "whisper_ready_ms_p90", "steps", "failed_steps",
-                  "cache_hit_share", "recall_calls", "recall_failures", "opencode_requests", "opencode_cost",
+                  "intents_resolved", "whispers", "whisper_ready_ms_p50", "whisper_ready_ms_p90",
+                  "recall_calls", "recall_failures", "opencode_requests", "opencode_cost",
                   "opencode_miss_cost"]
 
 

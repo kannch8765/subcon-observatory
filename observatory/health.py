@@ -13,9 +13,7 @@ THRESHOLDS = {
     "stuck_active_sessions": (None, 1),
     "unresolved_intent_age_h": (1, 24),
     "whisper_ready_p90_s_24h": (120, 300),
-    "letta_failed_step_share_24h": (0.05, 0.20),
     "disk_used_share": (0.80, 0.90),
-    "blocks_over_limit": (1, None),
     # A run whose exporters failed must never look green, and repeated partial failures must age out
     "collector_failed_exporters": (None, 1),
     "collector_last_success_age_h": (2, 26),
@@ -87,10 +85,6 @@ def values(db, now, disk_paths):
     p90 = pct(ready, 0.9)
     out["whisper_ready_p90_s_24h"] = p90 / 1000 if p90 is not None else None
 
-    steps_all = rows(db, "select * from letta_steps")
-    steps = [r for r in steps_all if within(r["created_at"], day_ago)]
-    out["letta_failed_step_share_24h"] = (sum(r["status"] == "FAILED" for r in steps) / len(steps)) if steps else None
-
     shares = []
     for path in disk_paths:
         try:
@@ -99,11 +93,6 @@ def values(db, now, disk_paths):
         except OSError:
             pass
     out["disk_used_share"] = max(shares) if shares else None
-
-    # Only agents that actually ran in the last 24 h: Letta keeps blocks of every old and sibling agent forever
-    active = {r["agent"] for r in steps_all if within(r["created_at"], day_ago)}
-    blocks = [b for b in rows(db, "select * from letta_blocks") if b["agent"] in active]
-    out["blocks_over_limit"] = sum(1 for b in blocks if isinstance(b["chars"], int) and isinstance(b["limit"], int) and b["chars"] > b["limit"]) if blocks else None
     return out
 
 
@@ -131,16 +120,13 @@ def check(db, now, config, collector_errors=(), last_success_at=None):
     measured["collector_failed_exporters"] = len(collector_errors)
     last_ok = parse_ts(last_success_at)
     measured["collector_last_success_age_h"] = (now - last_ok).total_seconds() / 3600 if last_ok else None
-    detached = config.get("COLLECT_LETTA") == "0"
-    suspended = detached and config.get("TRACE_RETENTION_SUSPENDED") == "1"
+    suspended = config.get("TRACE_RETENTION_SUSPENDED") == "1"  # set once retention no longer runs on this host
     retention_age = None if suspended else trace_retention_age_h(config.get("TELEMETRY_DIR"), now)
     untrusted = retention_age == UNTRUSTED_CLOCK
     measured["trace_retention_last_ok_age_h"] = None if untrusted else retention_age
     forced = {"trace_retention_last_ok_age_h": "warn"} if untrusted else {}
     checks = []
     for name, (warn, alert) in thresholds(config).items():
-        if detached and name in ("blocks_over_limit", "letta_failed_step_share_24h"):
-            continue
         if suspended and name == "trace_retention_last_ok_age_h":
             continue
         value = measured.get(name)
@@ -150,7 +136,6 @@ def check(db, now, config, collector_errors=(), last_success_at=None):
     overall = max((c["level"] for c in checks), key=LEVELS.index, default="ok")
     return {"schema": "subcon_health_v1", "generated_at": now.isoformat(), "last_success_at": last_success_at,
             "overall": overall, "checks": checks,
-            "info": {**({"letta": "unavailable"} if detached else {}),
-                     **({"trace_retention": "suspended"} if suspended else {}),
+            "info": {**({"trace_retention": "suspended"} if suspended else {}),
                      "unresolved_intents": measured["unresolved_intents"],
                      **({"trace_retention_clock": UNTRUSTED_CLOCK} if untrusted else {})}}

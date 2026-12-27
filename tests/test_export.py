@@ -10,7 +10,7 @@ from observatory.export import EXPORTERS, default_exporters, export
 
 h = lambda value: hashlib.sha256(value.encode()).hexdigest()[:12]
 
-FAKE_PSQL = pathlib.Path(__file__).parent / "fake_psql.py"
+FAKE_PSQL = pathlib.Path(__file__).parent / "fake_psql.py"  # used by the trace archive tests
 ALL = list(EXPORTERS)
 
 SECRET = "SECRET-いちご-text"
@@ -60,46 +60,6 @@ def deployment(tmp_path):
     git("init", "-q")
     git("commit", "-q", "--allow-empty", "-m", "Very Secret Commit")
 
-    ts = "2026-10-15 09:00:00.123456+09"
-    request = {"model": "deepseek/deepseek-v4.1", "tool_choice": "auto", "max_completion_tokens": 4096,
-               "messages": [{"role": "system", "content": SECRET}, {"role": "user", "content": "Kohaku said hello"}],
-               "tools": [{"name": "memory_search"}]}
-    response = {"choices": [{"finish_reason": "tool_calls", "message": {
-                    "content": SECRET, "reasoning_content": "my private feeling",
-                    "tool_calls": [{"function": {"name": "memory_search", "arguments": json.dumps(
-                        {"query": f"{SECRET} more words", "kind": "preference", "purpose": SECRET, "limit": 5}, ensure_ascii=False)}}]}}],
-                "usage": {"prompt_tokens": 9000, "completion_tokens": 1500, "completion_tokens_details": {"reasoning_tokens": 1400},
-                          "prompt_tokens_details": {"cached_tokens": 8800}}}
-    fixtures = {
-        "steps": [{"id": "step-1", "created_at": ts, "run_id": "run-1", "agent_id": "agent-1", "model": "deepseek/deepseek-v4.1",
-                   "status": "FAILED", "stop_reason": "llm_api_error", "error_type": "LLMTimeoutError", "prompt_tokens": "9000",
-                   "completion_tokens": "1500", "reasoning_tokens": "1400", "cached_input_tokens": "8800", "context_window_limit": "30000",
-                   "llm_request_ns": "24000000000", "tool_execution_ns": "", "step_ns": "25000000000"}],
-        "runs": [{"id": "run-1", "created_at": ts, "agent_id": "agent-1", "conversation_id": "conv-1", "status": "failed",
-                  "stop_reason": "llm_api_error", "background": "f", "ttft_ns": "", "total_duration_ns": "33000000000",
-                  "run_ns": "33000000000", "num_steps": "2", "tools_used": '["memory_search", "send_message"]'}],
-        "messages": [{"id": "message-1", "created_at": ts, "agent_id": "agent-1", "conversation_id": "conv-1", "run_id": "run-1",
-                      "step_id": "step-1", "role": "tool", "name": "memory_search", "content_chars": "120", "tool_calls": "",
-                      "is_err": "f", "sequence_id": "7",
-                      "tool_body": json.dumps([{"status": "error", "tool_return": f"memory_id: mem_abcdef12 {SECRET} snippet_id: s123"},
-                                               {"status": "error", "tool_call_id": "c1", "stdout": None, "stderr": None,
-                                                "func_response": json.dumps({"status": "Failed", "message": "Error: deliver_whisper "
-                                                    "may select only one memory and quote snippets surfaced by a prior foreground_recall "
-                                                    f"memory_search in this turn ({SECRET})"}, ensure_ascii=False)},
-                                               {"status": "success", "tool_return": "Kohaku said hello"}], ensure_ascii=False)}],
-        "block": [{"id": "block-1", "agent_id": "agent-1", "label": "persona", "chars": "2048", "limit": "5000",
-                   "created_at": ts, "updated_at": ts}],
-        "block_history": [{"block_id": "block-1", "sequence_number": "1", "chars": "1900", "actor_type": "letta_agent", "created_at": ts}],
-        "pg_class": [{"relname": "provider_traces", "total_bytes": "5100000000", "row_estimate": "20590"},
-                     {"relname": "_database", "total_bytes": "5600000000", "row_estimate": ""}],
-        "provider_traces": [{"id": "trace-1", "created_at": ts, "step_id": "step-1", "run_id": "run-1", "agent_id": "agent-1",
-                             "call_type": "agent_step", "req": json.dumps(request, ensure_ascii=False),
-                             "resp": json.dumps(response, ensure_ascii=False)},
-                            {"id": "trace-2", "created_at": ts, "step_id": "step-2", "run_id": "run-1", "agent_id": "agent-1",
-                             "call_type": "agent_step", "req": '{"broken": "\\ud800 ' + SECRET, "resp": ""}],
-    }
-    (tmp_path / "letta.json").write_text(json.dumps(fixtures, ensure_ascii=False))
-
     downloads = tmp_path / "downloads"
     downloads.mkdir()
     header = ["id", "requestID", "startedAt", "finishedAt", "durationMs", "outcome", "category", "protocol", "product", "stream",
@@ -120,7 +80,6 @@ def deployment(tmp_path):
     return {
         "STORE_DIR": str(store), "WHISPER_DIRS": str(whispers), "CLAUDE_HOME": str(home),
         "RECALL_LOG_GLOBS": str(log.parent / "*.log"), "DEPLOY_GIT_GLOBS": str(tmp_path / "checkouts" / "*"),
-        "LETTA_PSQL": str(FAKE_PSQL), "LETTA_PG_ARGS": str(tmp_path / "letta.json"),
         "OPENCODE_CSV_GLOBS": str(downloads / "request-logs-*.csv"),
     }
 
@@ -163,39 +122,12 @@ def test_structure_survives_sanitizing(deployment, tmp_path):
     assert json.loads((snap / "snapshot.json").read_text())["exporters"]["store"]["memories"]["rows"] == 1
 
 
-def test_letta_structure(deployment, tmp_path):
-    snap = export(deployment, ["letta", "letta_traces"], local=True, snapshot_dir=tmp_path / "snap")
-    step = read(snap / "letta" / "steps.csv")[0]
-    assert (step["model"], step["status"], step["error_type"]) == ("deepseek/deepseek-v4.1", "FAILED", "LLMTimeoutError")
-    assert step["llm_request_ms"] == "24000" and step["created_at"] == "2026-10-15 09:00:00.123456+09"
-    run = read(snap / "letta" / "runs.csv")[0]
-    assert run["tools_used"] == "memory_search>send_message" and run["background"] == "0" and run["total_ms"] == "33000"
-    message = read(snap / "letta" / "messages.csv")[0]
-    assert (message["n_memory_ids"], message["n_snippet_ids"], message["is_err"]) == ("1", "1", "0")
-    assert message["tool_status"] == "error>error>success"
-    assert message["tool_error"] == "other>whisper_not_surfaced"
-    assert read(snap / "letta" / "blocks.csv")[0]["label"] == "persona"
-    assert read(snap / "letta" / "block_history.csv")[0]["actor_type"] == "letta_agent"
-    sizes = {r["relation"]: r["total_bytes"] for r in read(snap / "letta" / "table_sizes.csv")}
-    assert sizes == {"provider_traces": "5100000000", "_database": "5600000000"}
-    trace, broken = read(snap / "letta_traces" / "traces.csv")
-    assert (trace["n_sys"], trace["n_user"], trace["tool_calls"], trace["finish_reason"]) == ("1", "1", "memory_search", "tool_calls")
-    assert (trace["reasoning_tokens"], trace["cached_tokens"], trace["resp_reasoning_chars"]) == ("1400", "8800", "18")
-    assert broken["parse_error"] == "bad_json"
-    call = read(snap / "letta_traces" / "tool_calls.csv")[0]
-    assert json.loads(call["arg_opts"]) == {"kind": "preference", "limit": 5}  # free-text `purpose` dropped
-    assert json.loads(call["arg_lens"])["query"] == len(f"{SECRET} more words") and call["query_words"] == "3"
-    for name in ("letta", "letta_traces"):
-        tables = json.loads((snap / name / "manifest.json").read_text())["tables"]
-        assert all(t["redacted_cells"] == 0 for t in tables.values()), tables
-
-
 def test_opencode_structure(deployment, tmp_path):
     snap = export({**deployment, "SSH_HOST": "unreachable.invalid"}, ["opencode"], snapshot_dir=tmp_path / "snap")  # local despite SSH
     ok, failed = read(snap / "opencode" / "requests.csv")  # the duplicate row from the second download is gone
     assert (ok["model"], ok["outcome"], ok["stream"]) == ("deepseek-v4.1-flash", "succeeded", "0")
     assert (ok["input_tokens"], ok["cache_read_tokens"], ok["ttft_ms"], ok["cost"]) == ("10803", "230784", "9558", "0.0025522")
-    assert ok["started_at"] == "2026-10-15T13:01:47.706000+00:00" and ok["conversation"] == h("conv-1")  # joins to letta runs.conversation
+    assert ok["started_at"] == "2026-10-15T13:01:47.706000+00:00" and ok["conversation"] == h("conv-1")
     assert (failed["status_code"], failed["error_code"]) == ("400", "inference_failed")
     manifest = json.loads((snap / "opencode" / "manifest.json").read_text())
     assert manifest["tables"]["requests"] == {"rows": 2, "redacted_cells": 0} and manifest["notes"]["files"] == 2
@@ -203,4 +135,5 @@ def test_opencode_structure(deployment, tmp_path):
 
 def test_opencode_runs_by_default_only_when_configured():
     assert "opencode" in default_exporters({"OPENCODE_CSV_GLOBS": "x"})
-    assert "opencode" not in default_exporters({}) and "letta_traces" not in default_exporters({})
+    assert "opencode" not in default_exporters({})
+    assert not any("letta" in name for name in EXPORTERS)

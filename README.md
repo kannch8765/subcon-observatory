@@ -1,6 +1,8 @@
 # subcon-observatory
 
-Read-only, sanitized observability for a [Subcon](https://github.com/kannch8765/claude-subconscious-wip) / Letta deployment.
+Read-only, sanitized observability for a [Subcon](https://github.com/kannch8765/claude-subconscious-wip) deployment.
+
+Letta has been retired: nothing here collects from it any more. Its past telemetry rows and the trace archives stay readable (see Trace archive below).
 
 It answers ops questions like "are batches failing?", "how long do whispers take?", and "did that deploy help?" without ever reading memory or chat content.
 
@@ -21,9 +23,7 @@ It answers ops questions like "are batches failing?", "how long do whispers take
 | `backlog` | Claude-P session state + transcripts | backlog (cursor vs. transcript length per session) |
 | `recall_log` | recall runtime logs | recall_events (whitelisted event templates) |
 | `deploy` | Subcon git checkouts | heads, reflog (sha, time, action verb) |
-| `letta` | Letta Postgres (read-only transactions) | steps (+ metrics), runs (+ metrics), messages (role, tool, sizes, ids-per-tool-return), blocks, block_history |
-| `letta_traces` | Letta `provider_traces` (opt-in, can be GBs) | traces (usage, finish reason, message mix per LLM call), tool_calls (argument shapes + whitelisted enum options) |
-| `opencode` | opencode gateway request-log CSVs downloaded from the console (read locally; there is no request-log API) | requests (timing, status/error code, tokens incl. cache read/write, cost; `conversation` joins to letta runs) |
+| `opencode` | opencode gateway request-log CSVs downloaded from the console (read locally; there is no request-log API) | requests (timing, status/error code, tokens incl. cache read/write, cost) |
 
 ## Usage
 
@@ -33,7 +33,6 @@ uv sync
 uv run pytest                              # secret-leak tests
 uv run python -m observatory.export        # -> $SNAPSHOT_ROOT/<UTC timestamp>/<exporter>/*.csv
 uv run python -m observatory.export --only store,backlog
-uv run python -m observatory.export --only letta_traces --since 2026-10-01   # bound the big one
 uv run python -m observatory.export --only opencode    # after downloading request logs from the opencode console
 ```
 
@@ -45,7 +44,7 @@ uv run python -m observatory.export --only opencode    # after downloading reque
 
 ```
 python3 -E -s -m observatory.collect --config <file> --plan                 # what it would do; writes nothing
-python3 -E -s -m observatory.collect --config <file> --since 2026-08-01     # first run / backfill (incl. letta_traces)
+python3 -E -s -m observatory.collect --config <file> --since 2026-08-01     # first run / backfill of the rollup
 python3 -E -s -m observatory.collect --config <file>                        # hourly, incremental
 ```
 
@@ -63,7 +62,8 @@ uv run python -m observatory.charts --db telemetry.db --out out/charts --day 202
 
 ### Trace archive and retention
 
-`observatory.trace_archive --plan` checks, read-only, how much of `provider_traces` could move into a lossless,
+The Letta database is gone, so `--plan`, `--archive`, `--delete` and the nightly `observatory.trace_retention` have no
+source any more; `--restore-day` still reads existing archives. For reference, `observatory.trace_archive --plan` checked, read-only, how much of `provider_traces` could move into a lossless,
 deduplicated archive (each distinct message stored once) and whether every old row rebuilds exactly. `--archive` writes
 that archive to a root-only SQLite file, re-reads every row from disk and marks it verified only if it rebuilds the
 Postgres row; `--restore-day` writes verified rows back out as CSV for psql. `--delete` removes old rows that are
@@ -78,25 +78,15 @@ Each snapshot has a `snapshot.json` (row and redaction counts per table, plus th
 - Weekly report delivery through the Subcon review bot
 - Swap the SSH export for a dedicated telemetry store once it exists
 
-### Detach the general collector
-
-Set `COLLECT_LETTA=0` in the collector config to exclude both PostgreSQL exporters, including
-backfills and explicit exports. Omission retains the legacy behavior. Check the read-only
-`observatory.collect --config FILE --plan` output before switching. Existing SQLite history
-and historical charts remain intact. Treat their Letta series as historical only.
-health.json marks Letta unavailable and skips its step and block checks. Store, backlog,
-whisper, deploy, recall log and configured offline CSV exports continue.
-
-Retention is an independent database writer. The switch does not stop it or suppress its
-age warning. Only after a verified final encrypted archive and an approved timer suspension
-also set `TRACE_RETENTION_SUSPENDED=1`. Remove that flag before resuming retention. Restore
-the previous collector settings only with a readable PG source. No schema migration.
+### Store exporter
 
 The store exporter requires a regular `memories.jsonl` ledger, including a valid
 zero-byte ledger. A missing ledger fails that exporter and flags collection health.
 Other exporters continue. Never create a ledger to bypass an unmounted store.
 
-Before exports, the collector annotates the currently published report when its
-generation mode differs from the configured mode. This also runs before the daily
-cutoff and on unsuccessful collections. The original day, timestamp and measurements
-stay unchanged. A mode annotation is not evidence of a successful collection.
+### Trace retention after Letta
+
+With no Letta database, trace retention has nothing to run against. Once its timer is stopped, set
+`TRACE_RETENTION_SUSPENDED=1` in the collector config so the health check stops waiting for its nightly run. Without
+that flag, a leftover `trace_retention.json` makes the check warn after 48 hours. No `trace_retention.json` at all means
+no retention check.
